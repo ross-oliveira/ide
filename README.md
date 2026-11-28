@@ -177,9 +177,13 @@ The main loop owns all state. Keyboard input, signals and PTY output (one
 blocking reader thread per session) arrive through one bounded channel. That
 gives backpressure without dropping bytes. Every output event carries the
 session id and a generation number, so late output from a closed or restarted
-process is ignored. Each loop iteration spends at most about 8 ms on queued
-events. Redraws happen only when visible state changed, at most about 60 times
-a second, so a flooding background session cannot freeze navigation. Input to
+process is ignored. When nothing happens the loop sleeps; it redraws
+only when visible state changed. There is no frame-rate cap: a frame is drawn
+as soon as the queued events are handled, so a key press is typically on
+screen about 1 ms after the program responds, and the host terminal coalesces
+frames to its display's refresh rate. Each loop iteration spends at most about
+8 ms on queued events, which bounds the redraw rate under an output flood, so
+a flooding session cannot freeze navigation. Input to
 a session goes through a per-session writer thread, so a child that stops
 reading cannot block the UI.
 

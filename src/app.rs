@@ -128,8 +128,9 @@ pub struct App {
 }
 
 const STOP_GRACE: Duration = Duration::from_millis(500);
-const FRAME: Duration = Duration::from_millis(16);
-/// Maximum time spent handling queued events before drawing again.
+/// Maximum time spent handling queued events before drawing again. Under a
+/// flood of output this is what limits the redraw rate; otherwise a frame is
+/// drawn as soon as the queue is empty.
 const EVENT_BUDGET: Duration = Duration::from_millis(8);
 
 impl App {
@@ -272,8 +273,9 @@ impl App {
         session::stop_all(&mut self.sessions, STOP_GRACE * 2);
     }
 
-    /// Runs until quit: handles events within a time budget per iteration and
-    /// redraws at most once per frame, only when visible state changed.
+    /// Runs until quit: handles queued events (within a time budget), then
+    /// redraws if visible state changed. There is no frame-rate cap; the host
+    /// terminal coalesces frames to its display's refresh rate.
     /// Each frame is sent as one synchronized update, so terminals that
     /// support mode 2026 never show it half drawn.
     pub fn run<W: std::io::Write>(
@@ -282,16 +284,13 @@ impl App {
         events: &Receiver<Event>,
     ) -> std::io::Result<()> {
         use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
-        let mut last_draw = Instant::now() - FRAME;
         let mut cursor_style = vt100::CursorStyle::Default;
         while !self.quit {
-            // Draw at most once per frame, and not while the active child is
-            // in the middle of a synchronized frame.
-            let draw_at = self.dirty.then(|| {
-                let frame_due = last_draw + FRAME;
-                self.active_session().sync_deadline().map_or(frame_due, |d| d.max(frame_due))
-            });
-            if draw_at.is_some_and(|t| t <= Instant::now()) {
+            // Don't draw while the active child is in the middle of a
+            // synchronized frame.
+            let now = Instant::now();
+            let draw_at = self.dirty.then(|| self.active_session().sync_deadline().unwrap_or(now));
+            if draw_at.is_some_and(|t| t <= now) {
                 let size = terminal.size()?;
                 self.sync_size(Rect::new(0, 0, size.width, size.height));
                 crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
@@ -302,7 +301,6 @@ impl App {
                     crossterm::queue!(terminal.backend_mut(), ui::cursor_style(style))?;
                 }
                 crossterm::execute!(terminal.backend_mut(), EndSynchronizedUpdate)?;
-                last_draw = Instant::now();
                 self.dirty = false;
             }
             let event = if let Some(t) = draw_at {

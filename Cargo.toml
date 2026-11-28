@@ -9,7 +9,7 @@ repository = "https://github.com/ross-oliveira/ide"
 readme = "README.md"
 keywords = ["terminal", "tui", "multiplexer", "workspace", "pty"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["implementation.md", "rustfmt.toml"]
+exclude = ["implementation.md", "rustfmt.toml", "docs/"]
 
 [dependencies]
 crossterm = "0.29"

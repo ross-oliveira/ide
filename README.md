@@ -8,6 +8,8 @@ session is a real interactive terminal and keeps running while hidden.
 It is a plain TUI: it works in any terminal, over SSH and on headless Linux
 and macOS. There is no daemon, mouse support, splits or detach/reattach.
 
+![ide running Neovim, with a sidebar listing Editor, Git, Server, Tests and Shell sessions](https://raw.githubusercontent.com/ross-oliveira/ide/main/docs/screenshot.png)
+
 ## Install
 
 Supported on macOS and Linux.

@@ -1,0 +1,192 @@
+# ide
+
+A small, keyboard-only terminal multiplexer and project launcher. Run `ide` in
+a project directory and it opens the terminal sessions listed in `ide.json`
+(editor, git UI, dev server, shell, …) side by side with a sidebar. Every
+session is a real interactive terminal and keeps running while hidden.
+
+It is a plain TUI: it works in any terminal, over SSH and on headless Linux
+and macOS. There is no daemon, mouse support, splits or detach/reattach.
+
+## Install
+
+Requires stable Rust (edition 2024, Rust 1.85+).
+
+```sh
+cargo build --release
+cp target/release/ide ~/.local/bin/   # or anywhere on $PATH
+# or: cargo install --path .
+```
+
+## Configure
+
+`ide` reads `ide.json` from the directory it is started in (parent
+directories are not searched). See [`examples/ide.json`](examples/ide.json):
+
+```json
+{
+  "navigationKey": "ctrl+space",
+  "sidebarVisible": true,
+  "tabs": [
+    { "name": "Editor", "command": "nvim ." },
+    { "name": "Git", "command": "lazygit" },
+    { "name": "Server", "command": "pnpm dev", "cwd": "./apps/web" },
+    { "name": "Shell", "command": "zsh" }
+  ]
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `tabs` | one shell | Ordered list. `name` and `command` are required and non-empty; `cwd` is optional and relative to the project directory. |
+| `navigationKey` | `ctrl+space` | Key that toggles Navigation mode: `ctrl+`/`alt+`/`shift+` plus a character, `space` or `f1`–`f12`. A bare printable key is rejected. |
+| `sidebarVisible` | `true` | Whether the sidebar is shown at startup. |
+
+Each `command` runs as `$SHELL -c '<command>'` (or `/bin/sh` if `$SHELL` is
+unset), so quoting, pipes and `&&` work as usual. New ad hoc shells run
+`$SHELL` interactively. Children inherit the environment with
+`TERM=xterm-256color`.
+
+Without `ide.json`, or with an empty `tabs` array, a single shell is opened.
+An invalid file (bad JSON, unknown fields, empty names) is reported before the
+terminal is touched, and `ide` exits with status 2.
+
+**Security:** `ide.json` runs arbitrary commands as you. Only run `ide` in
+projects whose configuration you trust, just as with a `Makefile` or
+`package.json` scripts. `ide` never reads or runs any other project file.
+
+## Keys
+
+`ide` starts in **Terminal mode**: every key goes to the active session except
+the navigation key. Ctrl+C, Ctrl+D, Esc, arrows, Alt combinations and Vim keys
+all reach the program unchanged. Pasted text always goes to the program and
+never triggers navigation.
+
+Press the navigation key to enter **Navigation mode**. Keys there are consumed
+by `ide` and never reach a session:
+
+| Key | Action |
+| --- | --- |
+| `j` / `k`, Down / Up | Move the selection |
+| `Enter` | Open the selected session |
+| `1`–`9` | Open that session |
+| `n` | New shell in the project directory |
+| `x` | Close the selected session (asks first if it is running) |
+| `r` | Restart the selected session (asks first if it is running) |
+| `b` | Toggle the sidebar |
+| `q` | Quit (asks first if sessions are running) |
+| `Esc` / navigation key | Back to Terminal mode |
+
+Confirmations take `y`, or `n`/`Esc` to cancel. When the sidebar is hidden it
+is shown as an overlay while navigating. If the window is too narrow (under 42
+columns) the sidebar is hidden automatically.
+
+Sidebar glyphs: `>` active session, `●` running, `○` exited, `✗` failed to
+start. The status line shows the mode, shortcuts and why a session stopped.
+
+**Ctrl+Space caveats:** most terminals send Ctrl+Space as a NUL byte, which
+`ide` understands. Some do not: macOS may reserve Ctrl+Space for switching
+input sources (System Settings → Keyboard → Keyboard Shortcuts), and some
+terminal or tmux configurations intercept it. In that case set, for example,
+`"navigationKey": "ctrl+g"`. The chosen key can then no longer be typed into
+sessions.
+
+## Process lifecycle
+
+- Tabs start in configuration order. A tab that fails to start (for example a
+  missing `cwd`) shows the error and can be restarted with `r`; the other tabs
+  are unaffected. A missing executable is reported by the shell (exit 127).
+- When a program exits, its tab keeps the last screen and shows the exit
+  status. Exiting the last shell does not quit `ide`.
+- Closing, restarting or quitting sends SIGHUP and SIGTERM to the session's
+  process group and to the terminal's foreground job, waits briefly
+  (0.5 s per session, 1 s when quitting), then sends SIGKILL. This stops
+  typical dev-server trees (`pnpm dev` → node → workers).
+- Processes that detach into their own session (`setsid`, daemons, `nohup …
+  &` started from an interactive shell in a separate job) can escape cleanup.
+- SIGTERM, SIGHUP (for example a dropped SSH connection), SIGINT and SIGQUIT make `ide`
+  stop its sessions and exit. There is no persistence: closing `ide` ends
+  everything it started.
+- The host terminal is restored on exit, on errors and on panics. After a
+  SIGKILL or a hard crash it may be left in raw mode; run `reset` or
+  `stty sane` to recover.
+
+## Terminal emulation
+
+Screen state comes from the [`vt100`](https://crates.io/crates/vt100) crate:
+colours (16/256/truecolour), bold/italic/underline/inverse, cursor movement,
+scroll regions, alternate screen, wide characters, bracketed paste and
+application cursor keys. Cursor shape requests (e.g. Neovim's insert-mode bar)
+are passed through to the host cursor. `ide` also answers the device-status,
+cursor-position and device-attribute queries. It reports itself as a basic
+VT100-class terminal, so programs do not assume extended protocols.
+
+**Synchronized output (DEC mode 2026)** is supported in both directions, so
+scrolling does not show half-drawn frames:
+
+- Programs inside `ide` can detect the mode (DECRQM) and wrap their redraws in
+  it; Neovim does this automatically. `ide` does not show a session's screen
+  while its frame is in progress, and gives up waiting after 100 ms.
+- `ide` writes each of its own frames in one buffered write, wrapped in mode
+  2026, so the host terminal shows it in one go. iTerm2, kitty, WezTerm,
+  Ghostty, Alacritty, foot, Windows Terminal and tmux 3.4+ support this; other
+  terminals ignore it.
+
+Keys are encoded the way xterm encodes them: control keys, Alt as an ESC
+prefix, arrows/Home/End (normal and application mode), Insert/Delete/Page
+keys, F1–F12 and modifier combinations (`ESC[1;5C` and so on).
+
+Not supported (known limitations):
+
+- No scrollback in `ide` itself; use the program's own (e.g. `less`, Neovim).
+- Mouse input is never captured or forwarded, by design.
+- OSC sequences (window titles, OSC 52 clipboard, colour queries), DCS, kitty
+  keyboard protocol, sixel/images and hyperlinks are ignored and never
+  forwarded to the host terminal.
+- Keypad application mode: the host terminal does not report keypad keys
+  separately, so they are sent as ordinary keys.
+- Key combinations that standard terminals do not encode (e.g. Ctrl+Enter,
+  Shift+Enter, Ctrl+`,`) arrive without their modifier.
+- Hidden sessions keep their previous size and are resized when shown.
+- Not full xterm or tmux compatibility.
+
+### Why vt100 0.18 and no `tui-term`
+
+The specification suggested `tui-term` for rendering. `tui-term` 0.3.4 is
+built on `vt100` 0.16, which panics in normal use. Testing found two cases:
+overwriting a wide (CJK/emoji) character whose right half was cut off when the
+window narrowed, and line wrapping on a one-row screen. Either one would crash
+the whole application. `vt100` 0.18 fixes both. Since `tui-term`'s widget only
+copies cells into the Ratatui buffer, `ide` does that directly (`ui.rs`,
+`render_screen`) instead of keeping two incompatible parser versions. A
+regression test covers these cases.
+
+## Architecture
+
+```text
+src/
+  main.rs     argument handling, terminal setup/restore (RAII guard, panic hook), signal and input threads
+  config.rs   ide.json parsing and validation
+  app.rs      app state, navigation state machine, session lifecycle, main loop
+  session.rs  PTY spawning, reader/writer threads, query replies, process-group shutdown
+  input.rs    navigation key bindings and key/paste encoding
+  ui.rs       layout, terminal rendering, sidebar and status line
+```
+
+The main loop owns all state. Keyboard input, signals and PTY output (one
+blocking reader thread per session) arrive through one bounded channel. That
+gives backpressure without dropping bytes. Every output event carries the
+session id and a generation number, so late output from a closed or restarted
+process is ignored. Each loop iteration spends at most about 8 ms on queued
+events. Redraws happen only when visible state changed, at most about 60 times
+a second, so a flooding background session cannot freeze navigation. Input to
+a session goes through a per-session writer thread, so a child that stops
+reading cannot block the UI.
+
+## Development
+
+```sh
+cargo test                      # unit + PTY integration tests
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+```

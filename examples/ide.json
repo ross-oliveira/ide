@@ -1,0 +1,10 @@
+{
+  "navigationKey": "ctrl+space",
+  "sidebarVisible": true,
+  "tabs": [
+    { "name": "Editor", "command": "nvim ." },
+    { "name": "Git", "command": "lazygit" },
+    { "name": "Server", "command": "pnpm dev", "cwd": "./apps/web" },
+    { "name": "Shell", "command": "zsh" }
+  ]
+}

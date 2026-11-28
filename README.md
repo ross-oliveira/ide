@@ -10,12 +10,46 @@ and macOS. There is no daemon, mouse support, splits or detach/reattach.
 
 ## Install
 
-Requires stable Rust (edition 2024, Rust 1.85+).
+Supported on macOS and Linux.
+
+**Homebrew** (macOS and Linux):
 
 ```sh
-cargo build --release
-cp target/release/ide ~/.local/bin/   # or anywhere on $PATH
-# or: cargo install --path .
+brew install ross-oliveira/tap/ide
+```
+
+**Prebuilt binary** (macOS and Linux, installs to `~/.cargo/bin`):
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ross-oliveira/ide/releases/latest/download/ide-installer.sh | sh
+```
+
+Binaries for each platform are also on the
+[releases page](https://github.com/ross-oliveira/ide/releases).
+
+**Cargo** (needs Rust 1.88+):
+
+```sh
+cargo install ide
+```
+
+**Nix**:
+
+```sh
+nix run github:ross-oliveira/ide                 # try it
+nix profile install github:ross-oliveira/ide     # install
+```
+
+Or add `github:ross-oliveira/ide` as a flake input and use
+`inputs.ide.packages.${system}.default`.
+
+**From source**, with the included script. It builds a release binary,
+installs it to `~/.local/bin` (or `$IDE_INSTALL_DIR`), and adds that directory
+to `PATH` in your shell's startup file if needed:
+
+```sh
+git clone https://github.com/ross-oliveira/ide && cd ide
+./install.sh                # ./install.sh --uninstall removes the binary
 ```
 
 ## Configure
@@ -193,4 +227,25 @@ reading cannot block the UI.
 cargo test                      # unit + PTY integration tests
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+nix develop                     # shell with the Rust toolchain
 ```
+
+### Releasing
+
+Releases are built by [cargo-dist](https://opensource.axo.dev/cargo-dist/)
+(`.github/workflows/release.yml`, configured in `dist-workspace.toml`). Bump
+`version` in `Cargo.toml`, commit, then:
+
+```sh
+git tag v0.1.0 && git push --tags   # builds binaries, creates the GitHub release,
+                                    # updates the Homebrew tap
+cargo publish                       # crates.io
+```
+
+The Homebrew step needs a `HOMEBREW_TAP_TOKEN` repository secret: a GitHub
+token with write access to `ross-oliveira/homebrew-tap`.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.

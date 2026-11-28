@@ -14,12 +14,6 @@ and macOS. There is no daemon, mouse support, splits or detach/reattach.
 
 Supported on macOS and Linux.
 
-**Homebrew** (macOS and Linux):
-
-```sh
-brew install ross-oliveira/tap/ide
-```
-
 **Prebuilt binary** (macOS and Linux, installs to `~/.cargo/bin`):
 
 ```sh
@@ -239,13 +233,11 @@ Releases are built by [cargo-dist](https://opensource.axo.dev/cargo-dist/)
 `version` in `Cargo.toml`, commit, then:
 
 ```sh
-git tag v0.1.0 && git push --tags   # builds binaries, creates the GitHub release,
-                                    # updates the Homebrew tap
-cargo publish                       # crates.io
+git tag v0.1.2 && git push origin v0.1.2   # builds binaries, creates the GitHub release
+cargo publish                              # crates.io
 ```
 
-The Homebrew step needs a `HOMEBREW_TAP_TOKEN` repository secret: a GitHub
-token with write access to `ross-oliveira/homebrew-tap`.
+The tag must match the `version` in `Cargo.toml`.
 
 ## License
 

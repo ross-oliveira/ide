@@ -6,6 +6,7 @@ rust-version = "1.88"
 description = "Keyboard-only terminal workspace: your editor, git UI, dev servers and shells as tabs in one terminal"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ross-oliveira/ide"
+homepage = "https://github.com/ross-oliveira/ide"
 readme = "README.md"
 keywords = ["terminal", "tui", "multiplexer", "workspace", "pty"]
 categories = ["command-line-utilities", "development-tools"]
@@ -26,3 +27,7 @@ vt100 = "0.18"
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+[lints.cargo]
+# dist needs `homepage` for the Homebrew formula, even though it equals `repository`.
+redundant_homepage = "allow"

@@ -57,7 +57,12 @@ git clone https://github.com/ross-oliveira/ide && cd ide
 ## Configure
 
 `ide` reads `ide.json` from the directory it is started in (parent
-directories are not searched). See [`examples/ide.json`](examples/ide.json):
+directories are not searched), then every `ide.<name>.json` there, in name
+order (see [Several configs](#several-configs)). `ide other.json` reads only
+that file (relative to the current directory, which stays the project
+directory). Everything below can also be set up from inside `ide` (`c`, `o`,
+`n`, `f`, `N`, then `s` to save), so you never have to write the JSON by hand.
+See [`examples/ide.json`](examples/ide.json):
 
 ```json
 {
@@ -66,30 +71,60 @@ directories are not searched). See [`examples/ide.json`](examples/ide.json):
   "tabs": [
     { "name": "Editor", "command": "nvim ." },
     { "name": "Git", "command": "lazygit" },
-    { "name": "Server", "command": "pnpm dev", "cwd": "./apps/web" },
-    { "name": "Shell", "command": "zsh" }
+    {
+      "name": "Web",
+      "collapsed": false,
+      "tabs": [
+        { "name": "Server", "command": "pnpm dev", "cwd": "./apps/web" },
+        { "name": "Tests", "command": "pnpm test --watch", "cwd": "./apps/web" }
+      ]
+    },
+    { "name": "Shell" }
   ]
 }
 ```
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `tabs` | one shell | Ordered list. `name` and `command` are required and non-empty; `cwd` is optional and relative to the project directory. |
+| `tabs` | one shell | Ordered list of tabs and folders. A tab has a non-empty `name`, an optional `command` (omitted: an interactive shell), an optional `cwd`, relative to the project directory, and `lazy` (default `false`): a lazy tab's command only starts when the tab is first opened. |
+| folder | | An entry with `tabs` is a folder: a non-empty `name`, its own `tabs` (folders do not nest) and `collapsed` (default `false`). Folders take no `command`, `cwd` or `lazy`. |
 | `navigationKey` | `ctrl+space` | Key that toggles Navigation mode: `ctrl+`/`alt+`/`shift+` plus a character, `space` or `f1`–`f12`. A bare printable key is rejected. |
 | `sidebarVisible` | `true` | Whether the sidebar is shown at startup. |
+| `icons` | `auto` | Nerd Font folder and terminal icons in the sidebar: `on`, `off`, or `auto`, which shows them in terminals that bundle the Nerd Font symbols (kitty, WezTerm, Ghostty). Use `on` if your terminal font is a Nerd Font. |
+| `override` | `false` | Open this config on its own, ignoring the others (see below). |
+
+### Several configs
+
+Besides `ide.json`, every `ide.<name>.json` in the project directory is
+opened too, for example a personal, git-ignored `ide.local.json`. Its tabs
+and folders come below those of `ide.json`, under a divider showing its name
+(`local`). `ide.json` is the main config: its `navigationKey`, `sidebarVisible`
+and `icons` apply. If there is no `ide.json`, the main config starts empty and
+is saved to `ide.json`.
+
+A config with `"override": true` is opened alone, and its own key, sidebar and
+icon settings apply. If several configs set `override`, `ide` asks at startup
+which one to open (`j`/`k`, Enter; Esc quits) before starting anything.
+
+Without any configuration, or when no config has a tab, a single shell is
+opened.
 
 Each `command` runs as `$SHELL -c '<command>'` (or `/bin/sh` if `$SHELL` is
 unset), so quoting, pipes and `&&` work as usual. New ad hoc shells run
 `$SHELL` interactively. Children inherit the environment with
 `TERM=xterm-256color`.
 
-Without `ide.json`, or with an empty `tabs` array, a single shell is opened.
-An invalid file (bad JSON, unknown fields, empty names) is reported before the
-terminal is touched, and `ide` exits with status 2.
+An invalid file (bad JSON, unknown fields, empty names) doesn't stop `ide`:
+it is listed in a notice at startup and left out (a broken `ide.json` is
+replaced by an empty main config), so everything else still opens. Press any
+key to continue or Esc to quit. Saving over a broken file asks first. Only a
+file named on the command line (`ide <file>`) must be valid; otherwise `ide`
+exits with status 2.
 
-**Security:** `ide.json` runs arbitrary commands as you. Only run `ide` in
-projects whose configuration you trust, just as with a `Makefile` or
-`package.json` scripts. `ide` never reads or runs any other project file.
+**Security:** `ide.json` and `ide.<name>.json` run arbitrary commands as you.
+Only run `ide` in projects whose configuration you trust, just as with a
+`Makefile` or `package.json` scripts. `ide` never reads or runs any other
+project file.
 
 ## Keys
 
@@ -104,20 +139,73 @@ by `ide` and never reach a session:
 | Key | Action |
 | --- | --- |
 | `j` / `k`, Down / Up | Move the selection |
-| `Enter` | Open the selected session |
-| `1`–`9` | Open that session |
-| `n` | New shell in the project directory |
-| `x` | Close the selected session (asks first if it is running) |
+| `h` / `l`, Left / Right | Jump to the start of this config (or else the previous one) / to the next config |
+| `Enter` | Open the selected session, collapse / expand the selected folder, or edit the selected config |
+| `1`–`9` | Open that row's session, or collapse / expand that row's folder |
+| `n` | New shell in the project directory: inside the selected folder if it is expanded, otherwise at the end of the selected config |
+| `f` | New folder at the end of the selected config (type a name, Enter; an empty name gives `Folder`) |
+| `N` | New config `ide.<name>.json` (type the name), added at the end and saved with `s` |
+| `x` | Close the selected session, a folder with all its sessions, or a config with all of its (asks first if any is running). Closing a config only affects this run; its file stays |
 | `r` | Restart the selected session (asks first if it is running) |
+| `c` | Edit the selected session, folder or config (see below) |
+| `o` | Edit the settings of the config the selection belongs to, including the main one |
+| `d` | Cut the selected session or folder (marks it dimmed; `d` again cancels) |
+| `y` | Copy the selected session or folder |
+| `p` / `P` | Paste below / above the selection |
+| `z` | Toggle lazy start for the selected session |
+| `s` | Save the selected config (see below) |
 | `b` | Toggle the sidebar |
 | `q` | Quit (asks first if sessions are running) |
 | `Esc` / navigation key | Back to Terminal mode |
 
-Confirmations take `y`, or `n`/`Esc` to cancel. When the sidebar is hidden it
+**Info and editing:** while navigating, a panel next to the sidebar shows the
+selected row: for a session its command, directory, lazy setting, status and
+config file; for a folder its sessions; for a config its file and settings.
+`c` turns the panel into a form: `j`/`k` choose a field, Enter (or Space)
+changes it, Esc goes back. Text fields (names, command, directory, navigation
+key) are typed in: Enter applies, Esc cancels. The rest toggle or cycle.
+
+| Edit | Fields |
+| --- | --- |
+| Session | Name, Command (empty: an interactive shell), Directory (relative to the project; `.` is the project), Lazy |
+| Folder | Name, Collapsed |
+| Config | Name (not for `ide.json`; renaming `local` to `mine` saves to `ide.mine.json`, the old file stays), Override, Navigation key, Sidebar, Icons |
+
+A new command or directory applies when the session next starts (`r`).
+Navigation key, sidebar and icon changes to the main config apply at once;
+`override` applies the next time `ide` starts. Nothing is written until you
+save with `s`.
+
+**Moving and copying:** `d` then `p` moves a session or folder without
+stopping it, so this is how you reorder the sidebar and move sessions into
+or out of folders and between configs (`h`/`l` jump there). A paste below a
+config's divider puts it at the start of that config, `P` above a divider at
+the end of the previous one. A paste below an expanded folder puts a session at the
+top of that folder, and a paste next to a session inside a folder keeps it
+in that folder. To take a session out of a folder, paste it next to a
+top-level session or a collapsed folder, or with `P` above the folder.
+Folders do not nest, so a folder always lands at the top level. `y` copies
+only the configuration: each `p` starts a new session with the same name,
+command and directory, or a new folder of them.
+
+**Lazy sessions** (`"lazy": true`, or `z`) wait for their first opening before
+running their command, which keeps rarely used servers or builds from
+starting with `ide`. The session shown at startup always starts. Turning lazy
+off on a session that has not started yet starts it; turning it on for a
+running session only changes how it starts next time (once saved).
+
+`1`–`9` number the visible sessions and folders (config dividers have no
+number), so expanding or
+collapsing a folder renumbers the rows below it, and sessions in a collapsed
+folder have no number. Picking a folder by number keeps Navigation mode, so
+you can then pick one of its sessions. Confirmations take `y`, or `n`/`Esc`
+to cancel. In text prompts, Backspace deletes, Ctrl+U clears, Enter accepts
+and Esc cancels. When the sidebar is hidden it
 is shown as an overlay while navigating. If the window is too narrow (under 42
 columns) the sidebar is hidden automatically.
 
-Sidebar glyphs: `>` active session, `●` running, `○` exited, `✗` failed to
+Sidebar glyphs: `>` active session (on a collapsed folder: it is inside),
+`─ name ─` start of a config, `▾`/`▸` expanded/collapsed folder (with icons: an open/closed folder icon), `◌` lazy, not started yet, `●` running, `○` exited, `✗` failed to
 start. The status line shows the mode, shortcuts and why a session stopped.
 
 **Ctrl+Space caveats:** most terminals send Ctrl+Space as a NUL byte, which
@@ -126,6 +214,19 @@ input sources (System Settings → Keyboard → Keyboard Shortcuts), and some
 terminal or tmux configurations intercept it. In that case set, for example,
 `"navigationKey": "ctrl+g"`. The chosen key can then no longer be typed into
 sessions.
+
+### Saving the layout
+
+`s` writes the config the selection belongs to: its sessions and folders
+(names, commands, working directories, collapsed and lazy state) and its
+settings. Other configs are not touched. The prompt starts with that config's
+file (`ide.json`, `ide.local.json`, …); the name must be a
+plain file name, since files are only saved in the current directory, and
+`.json` is added if missing. An existing file is replaced only after
+confirmation. Settings at their default are left out of the file. A file
+named neither `ide.json` nor `ide.<name>.json` is not opened automatically;
+open it with `ide <file>.json`.
+Ad hoc shells are saved as tabs without a `command`.
 
 ## Process lifecycle
 
@@ -201,12 +302,12 @@ regression test covers these cases.
 
 ```text
 src/
-  main.rs     argument handling, terminal setup/restore (RAII guard, panic hook), signal and input threads
-  config.rs   ide.json parsing and validation
-  app.rs      app state, navigation state machine, session lifecycle, main loop
+  main.rs     argument handling, config loading and override choice, terminal setup/restore (RAII guard, panic hook), signal and input threads
+  config.rs   ide.json / ide.<name>.json discovery, parsing, validation and saving
+  app.rs      app state (configs, folders, sessions), navigation state machine, edit form, session lifecycle, main loop
   session.rs  PTY spawning, reader/writer threads, query replies, process-group shutdown
   input.rs    navigation key bindings and key/paste encoding
-  ui.rs       layout, terminal rendering, sidebar and status line
+  ui.rs       layout, terminal rendering, sidebar, info/edit panel, override picker and status line
 ```
 
 The main loop owns all state. Keyboard input, signals and PTY output (one

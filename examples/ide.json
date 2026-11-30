@@ -4,7 +4,14 @@
   "tabs": [
     { "name": "Editor", "command": "nvim ." },
     { "name": "Git", "command": "lazygit" },
-    { "name": "Server", "command": "pnpm dev", "cwd": "./apps/web" },
-    { "name": "Shell", "command": "zsh" }
+    {
+      "name": "Web",
+      "collapsed": false,
+      "tabs": [
+        { "name": "Server", "command": "pnpm dev", "cwd": "./apps/web" },
+        { "name": "Tests", "command": "pnpm test --watch", "cwd": "./apps/web" }
+      ]
+    },
+    { "name": "Shell" }
   ]
 }

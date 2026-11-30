@@ -17,6 +17,8 @@ const SYNC_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
+    /// A lazy session that has not been opened yet.
+    Pending,
     Running,
     Exited(String),
     Failed(String),
@@ -88,19 +90,21 @@ impl vt100::Callbacks for Responder {
 }
 
 impl Session {
-    /// Creates the session and starts its process. Spawn failures are shown
-    /// inside the session instead of being returned.
+    /// Creates the session and, unless it is lazy, starts its process.
+    /// Spawn failures are shown inside the session instead of being returned.
     pub fn new(id: u64, tab: Tab, size: (u16, u16), events: &mpsc::SyncSender<Event>) -> Session {
         let mut session = Session {
             id,
             generation: 0,
             tab,
-            parser: vt100::Parser::new_with_callbacks(NonZeroU16::MIN, NonZeroU16::MIN, 0, Responder::default()),
-            status: Status::Running,
+            parser: vt100::Parser::new_with_callbacks(non_zero(size.0), non_zero(size.1), 0, Responder::default()),
+            status: Status::Pending,
             process: None,
             sync_since: None,
         };
-        session.start(size, events);
+        if !session.tab.lazy {
+            session.start(size, events);
+        }
         session
     }
 
@@ -260,8 +264,8 @@ impl Session {
 /// Stops the sessions' processes: SIGHUP/SIGTERM to their process groups,
 /// up to `grace` for them to exit, then SIGKILL. The PTYs are closed and the
 /// reader threads end once the remaining slave descriptors are gone.
-pub fn stop_all(sessions: &mut [Session], grace: Duration) {
-    let groups: Vec<Vec<i32>> = sessions.iter().map(Session::process_groups).collect();
+pub fn stop_all(sessions: &mut [&mut Session], grace: Duration) {
+    let groups: Vec<Vec<i32>> = sessions.iter().map(|s| s.process_groups()).collect();
     let signal_all = |sig| {
         for &g in groups.iter().flatten() {
             unsafe { libc::kill(-g, sig) };

@@ -1,15 +1,15 @@
 //! Integration tests that spawn real processes on pseudoterminals.
 
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
-use ide::app::{App, Event, Mode};
-use ide::config::{Config, Tab};
+use ide::app::{App, Event, Item, Mode};
+use ide::config::{Config, Source, Tab};
 use ide::session::{self, Session, Status};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 fn tab(command: &str) -> Tab {
-    Tab { name: "test".into(), command: Some(command.into()), cwd: std::env::temp_dir() }
+    Tab { name: "test".into(), command: Some(command.into()), cwd: std::env::temp_dir(), lazy: false }
 }
 
 fn channel() -> (SyncSender<Event>, Receiver<Event>) {
@@ -134,9 +134,9 @@ fn stop_all_kills_process_trees() {
     let b = Session::new(2, tab("trap '' HUP TERM; sleep 9873; sleep 9873"), (5, 40), &tx);
     std::thread::sleep(Duration::from_millis(300));
     assert!(pgrep("sleep 987[123]"));
-    let mut sessions = vec![a, b];
+    let mut sessions = [a, b];
     let start = Instant::now();
-    session::stop_all(&mut sessions, Duration::from_millis(300));
+    session::stop_all(&mut sessions.iter_mut().collect::<Vec<_>>(), Duration::from_millis(300));
     assert!(start.elapsed() < Duration::from_secs(2));
     std::thread::sleep(Duration::from_millis(100));
     assert!(!pgrep("sleep 987[123]"), "processes survived");
@@ -154,25 +154,37 @@ fn toggle() -> Event {
 }
 
 fn app(tabs: &str) -> (App, Receiver<Event>) {
+    app_in(tabs, std::env::temp_dir())
+}
+
+fn app_in(tabs: &str, root: PathBuf) -> (App, Receiver<Event>) {
     let (tx, rx) = channel();
-    let config = Config::parse(&format!(r#"{{"tabs":[{tabs}]}}"#), &std::env::temp_dir()).unwrap();
-    (App::new(config, std::env::temp_dir(), (80, 24), tx), rx)
+    let config = Config::parse(&format!(r#"{{"icons":"off","tabs":[{tabs}]}}"#), &root).unwrap();
+    (App::new(vec![Source { file: "ide.json".into(), config }], root, (80, 24), tx), rx)
+}
+
+fn sessions(app: &App) -> Vec<&Session> {
+    app.sessions().collect()
+}
+
+fn names(app: &App) -> Vec<&str> {
+    app.sessions().map(|s| s.tab.name.as_str()).collect()
 }
 
 #[test]
 fn stale_output_from_restarted_session_is_ignored() {
     let (mut app, _rx) = app(r#"{"name":"a","command":"cat"}"#);
-    let (id, old) = (app.sessions[0].id, app.sessions[0].generation);
+    let (id, old) = (sessions(&app)[0].id, sessions(&app)[0].generation);
     for e in [toggle(), ch('r'), ch('y')] {
         app.handle(e);
     }
-    let new = app.sessions[0].generation;
+    let new = sessions(&app)[0].generation;
     assert_ne!(old, new);
-    assert!(app.sessions[0].is_running());
+    assert!(sessions(&app)[0].is_running());
     app.handle(Event::Output { id, generation: old, bytes: b"stale".to_vec() });
-    assert!(!contents(&app.sessions[0]).contains("stale"));
+    assert!(!contents(sessions(&app)[0]).contains("stale"));
     app.handle(Event::Output { id, generation: new, bytes: b"fresh".to_vec() });
-    assert!(contents(&app.sessions[0]).contains("fresh"));
+    assert!(contents(sessions(&app)[0]).contains("fresh"));
     // Events for a session that no longer exists are ignored too.
     app.handle(Event::Output { id: 999, generation: 1, bytes: b"ghost".to_vec() });
     app.shutdown();
@@ -186,21 +198,19 @@ fn close_selects_nearest_and_last_close_opens_shell() {
     for e in [toggle(), ch('2'), toggle(), ch('x'), ch('y')] {
         app.handle(e);
     }
-    let names: Vec<&str> = app.sessions.iter().map(|s| s.tab.name.as_str()).collect();
-    assert_eq!(names, ["a", "c"]);
+    assert_eq!(names(&app), ["a", "c"]);
     assert_eq!(app.active_session().tab.name, "c");
     assert!(matches!(app.mode, Mode::Navigation { selected: 1, .. }));
     // Close the remaining tabs; a fresh shell replaces the last one.
     for e in [ch('x'), ch('y'), ch('x'), ch('y')] {
         app.handle(e);
     }
-    assert_eq!(app.sessions.len(), 1);
-    assert_eq!(app.active, 0);
-    assert_eq!(app.sessions[0].tab.command, None);
-    assert_eq!(app.sessions[0].tab.name, "Shell");
+    assert_eq!(names(&app), ["Shell"]);
+    assert_eq!(app.active, sessions(&app)[0].id);
+    assert_eq!(sessions(&app)[0].tab.command, None);
     app.handle(ch('n')); // still in Navigation mode
-    assert_eq!(app.sessions[1].tab.name, "Shell 2");
-    assert!(app.sessions[0].is_running());
+    assert_eq!(names(&app), ["Shell", "Shell 2"]);
+    assert!(sessions(&app)[0].is_running());
     app.shutdown();
 }
 
@@ -218,15 +228,15 @@ fn navigation_keys_and_paste_do_not_reach_children() {
         app.handle(e);
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !contents(&app.sessions[0]).contains("q1xz\n") && Instant::now() < deadline {
+    while !contents(sessions(&app)[0]).contains("q1xz\n") && Instant::now() < deadline {
         if let Ok(e) = rx.recv_timeout(Duration::from_millis(50)) {
             app.handle(e);
         }
     }
-    let screen = contents(&app.sessions[0]);
+    let screen = contents(sessions(&app)[0]);
     assert!(screen.starts_with("q1xz\nq1xz"), "{screen:?}");
-    assert_eq!(app.active, 0);
-    assert_eq!(app.sessions.len(), 2);
+    assert_eq!(app.active, sessions(&app)[0].id);
+    assert_eq!(names(&app), ["a", "b"]);
     app.shutdown();
 }
 
@@ -280,4 +290,459 @@ fn synchronized_output_is_detected_and_tracked() {
     assert!(s.sync_deadline().is_none());
     s.process_output(b"\x1b[?25;2026h");
     assert!(s.sync_deadline().is_some());
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        app.handle(ch(c));
+    }
+}
+fn enter() -> Event {
+    key(KeyCode::Enter, KeyModifiers::NONE)
+}
+
+fn temp_project(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ide-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn folders_hold_new_shells_and_collapse() {
+    let (mut app, _rx) = app(r#"{"name":"a","command":"cat"}"#);
+    // f, a name and Enter create a folder and select it; n opens a shell in it.
+    app.handle(toggle());
+    app.handle(ch('f'));
+    type_text(&mut app, "Work");
+    app.handle(enter());
+    assert_eq!(app.mode, Mode::Navigation { selected: 1, confirm: None });
+    app.handle(ch('n'));
+    assert_eq!(app.mode, Mode::Terminal);
+    let Item::Folder(folder) = &app.items[2] else { panic!("no folder") };
+    assert_eq!(folder.name, "Work");
+    assert_eq!(folder.sessions.len(), 1);
+    assert_eq!(app.active, folder.sessions[0].id);
+    assert_eq!(app.rows().len(), 3);
+
+    // Another shell while a session in the folder is selected joins it too.
+    for e in [toggle(), ch('n')] {
+        app.handle(e);
+    }
+    assert_eq!(names(&app), ["a", "Shell", "Shell 2"]);
+    // Collapse with Enter on the folder: its sessions are hidden.
+    for e in [toggle(), ch('k'), ch('k'), enter()] {
+        app.handle(e);
+    }
+    assert_eq!(app.rows().len(), 2);
+    assert!(matches!(app.mode, Mode::Navigation { selected: 1, .. }));
+    // Digits number visible rows: 2 (the folder) unfolds it and stays in
+    // Navigation mode, 4 is then its second shell, and 2 folds it again.
+    app.handle(ch('2'));
+    assert_eq!(app.rows().len(), 4);
+    assert!(matches!(app.mode, Mode::Navigation { selected: 1, .. }));
+    app.handle(ch('4'));
+    assert_eq!(app.mode, Mode::Terminal);
+    assert_eq!(app.active, sessions(&app)[2].id);
+    for e in [toggle(), ch('2'), ch('3')] {
+        app.handle(e);
+    }
+    assert_eq!(app.rows().len(), 2);
+    assert!(matches!(app.mode, Mode::Navigation { selected: 1, .. }), "3 is past the last visible row");
+
+    // Closing the (selected) folder stops its sessions; the previous session
+    // takes over.
+    for e in [ch('x'), ch('y')] {
+        app.handle(e);
+    }
+    assert_eq!(names(&app), ["a"]);
+    assert_eq!(app.active, sessions(&app)[0].id);
+    app.shutdown();
+}
+
+#[test]
+fn layout_is_saved_to_the_project_directory() {
+    let dir = temp_project("save");
+    let (mut app, _rx) = app_in(
+        r#"{"name":"Editor","command":"cat"},{"name":"Web","collapsed":true,"tabs":[{"name":"Dev","command":"cat","cwd":"sub"}]}"#,
+        dir.clone(),
+    );
+    app.handle(toggle());
+    app.handle(ch('s'));
+    for _ in 0.."ide.json".len() {
+        app.handle(key(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    type_text(&mut app, "layout");
+    app.handle(enter());
+    let saved = std::fs::read_to_string(dir.join("layout.json")).expect("saved with .json appended");
+    let config = Config::parse(&saved, &dir).unwrap();
+    assert_eq!(config.entries.len(), 2);
+    assert!(saved.contains(r#""collapsed": true"#), "{saved}");
+    assert!(saved.contains(r#""cwd": "sub""#), "{saved}");
+    assert!(app.message.as_deref().is_some_and(|m| m.contains("layout.json")));
+
+    // Saving again over the file asks first; n keeps the old contents.
+    std::fs::write(dir.join("layout.json"), "old").unwrap();
+    app.handle(ch('s'));
+    for _ in 0.."ide.json".len() {
+        app.handle(key(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    type_text(&mut app, "layout.json");
+    app.handle(enter());
+    assert!(matches!(&app.mode, Mode::Navigation { confirm: Some(_), .. }), "{:?}", app.mode);
+    app.handle(ch('n'));
+    assert_eq!(std::fs::read_to_string(dir.join("layout.json")).unwrap(), "old");
+    // Paths are refused: files only go to the project directory.
+    app.handle(ch('s'));
+    type_text(&mut app, "/../x");
+    app.handle(enter());
+    assert!(matches!(&app.mode, Mode::Prompt { error: Some(_), .. }), "{:?}", app.mode);
+    app.shutdown();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sidebar_leaves_a_gap_below_the_title() {
+    let (mut app, _rx) =
+        app(r#"{"name":"Editor","command":"cat"},{"name":"Web","tabs":[{"name":"Dev","command":"cat"}]}"#);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 10)).unwrap();
+    app.handle(toggle());
+    terminal.draw(|frame| ide::ui::draw(frame, &app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let row = |y: u16| (0..ide::ui::SIDEBAR_WIDTH - 1).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+    assert!(row(0).starts_with(" ide · "), "{:?}", row(0));
+    assert_eq!(row(1).trim(), "");
+    assert!(row(2).starts_with(">1 Editor"), "{:?}", row(2));
+    assert!(row(3).starts_with(" 2 ▾ Web"), "{:?}", row(3));
+    assert!(row(4).starts_with(" 3   Dev"), "{:?}", row(4));
+    app.shutdown();
+}
+
+/// Names per sidebar entry, with a folder's sessions in brackets.
+fn tree(app: &App) -> Vec<String> {
+    // items[0] is the main config's header.
+    app.items[1..]
+        .iter()
+        .map(|item| match item {
+            Item::Config(c) => format!("--{}", c.file),
+            Item::Session(s) => s.tab.name.clone(),
+            Item::Folder(f) => {
+                let names: Vec<&str> = f.sessions.iter().map(|s| s.tab.name.as_str()).collect();
+                format!("{}[{}]", f.name, names.join(","))
+            }
+        })
+        .collect()
+}
+
+fn selected(app: &App) -> usize {
+    match app.mode {
+        Mode::Navigation { selected, .. } => selected,
+        _ => panic!("not navigating: {:?}", app.mode),
+    }
+}
+
+#[test]
+fn new_shell_on_collapsed_folder_goes_outside() {
+    let (mut app, _rx) =
+        app(r#"{"name":"a","command":"cat"},{"name":"F","collapsed":true,"tabs":[{"name":"b","command":"cat"}]}"#);
+    for e in [toggle(), ch('j'), ch('n')] {
+        app.handle(e);
+    }
+    assert_eq!(tree(&app), ["a", "F[b]", "Shell"]);
+    app.shutdown();
+}
+
+#[test]
+fn cut_and_paste_moves_running_sessions() {
+    let (mut app, _rx) = app(
+        r#"{"name":"a","command":"cat"},{"name":"b","command":"cat"},{"name":"F","tabs":[{"name":"c","command":"cat"}]}"#,
+    );
+    let b = sessions(&app)[1].id;
+    // Rows: 1 a, 2 b, 3 F, 4 c. Cut b and paste below the expanded folder:
+    // it becomes the folder's first session, still the same running process.
+    app.handle(toggle());
+    for e in [ch('j'), ch('d')] {
+        app.handle(e);
+    }
+    assert_eq!(app.message.as_deref().map(|m| m.starts_with("Cut \"b\"")), Some(true));
+    assert_eq!(tree(&app), ["a", "b", "F[c]"], "cut only marks");
+    for e in [ch('j'), ch('p')] {
+        app.handle(e);
+    }
+    assert_eq!(tree(&app), ["a", "F[b,c]"]);
+    let moved = sessions(&app)[1];
+    assert_eq!((moved.id, moved.is_running()), (b, true));
+    assert_eq!(selected(&app), 2, "the pasted row is selected");
+    assert_eq!(app.clipboard, None);
+
+    // Paste with nothing cut does nothing.
+    app.handle(ch('p'));
+    assert_eq!(tree(&app), ["a", "F[b,c]"]);
+    // Cut c (row 4) and paste above a: out of the folder, to the top.
+    for e in [ch('4'), toggle()] {
+        app.handle(e);
+    }
+    for e in [ch('d'), ch('1'), toggle(), ch('P')] {
+        app.handle(e);
+    }
+    assert_eq!(tree(&app), ["c", "a", "F[b]"]);
+    // A folder moves as a whole; pasting it next to a session inside another
+    // place keeps it at the top level.
+    for e in [ch('3'), ch('d'), ch('k'), ch('k'), ch('P')] {
+        app.handle(e);
+    }
+    assert_eq!(tree(&app), ["F[b]", "c", "a"]);
+    // d twice cancels; pasting a cut onto itself changes nothing.
+    for e in [ch('d'), ch('d')] {
+        app.handle(e);
+    }
+    assert_eq!(app.clipboard, None);
+    for e in [ch('d'), ch('p')] {
+        app.handle(e);
+    }
+    assert_eq!(tree(&app), ["F[b]", "c", "a"]);
+    assert_eq!(sessions(&app).len(), 3);
+    app.shutdown();
+}
+
+#[test]
+fn copy_and_paste_starts_new_sessions() {
+    let (mut app, _rx) = app(r#"{"name":"a","command":"cat"},{"name":"F","tabs":[{"name":"b","command":"cat"}]}"#);
+    // Copy a; paste twice below b (inside F), then copy the folder.
+    for e in [toggle(), ch('y'), ch('j'), ch('j'), ch('p'), ch('p')] {
+        app.handle(e);
+    }
+    assert_eq!(tree(&app), ["a", "F[b,a,a]"]);
+    let ids: std::collections::HashSet<u64> = app.sessions().map(|s| s.id).collect();
+    assert_eq!(ids.len(), 4, "every copy is its own session");
+    assert!(app.sessions().all(|s| s.is_running()));
+    for e in [ch('2'), ch('2'), ch('y'), ch('p')] {
+        app.handle(e);
+    }
+    // Pressing 2 twice folded and unfolded F, so it was pasted after F.
+    assert_eq!(tree(&app), ["a", "F[b,a,a]", "F[b,a,a]"]);
+    assert_eq!(app.sessions().count(), 7);
+    app.shutdown();
+}
+
+#[test]
+fn lazy_sessions_start_when_opened() {
+    let (mut app, _rx) = app(
+        r#"{"name":"a","command":"cat","lazy":true},{"name":"b","command":"cat","lazy":true},{"name":"c","command":"cat","lazy":true}"#,
+    );
+    let status = |app: &App| app.sessions().map(|s| s.status.clone()).collect::<Vec<_>>();
+    // The first session is shown at startup, so it starts right away.
+    assert_eq!(status(&app), [Status::Running, Status::Pending, Status::Pending]);
+    for e in [toggle(), ch('2')] {
+        app.handle(e);
+    }
+    assert_eq!(status(&app), [Status::Running, Status::Running, Status::Pending]);
+    // z on a pending session turns lazy off, which starts it; z again only
+    // marks it lazy (for saving) and leaves it running.
+    for e in [toggle(), ch('j'), ch('z')] {
+        app.handle(e);
+    }
+    assert!(app.message.as_deref().is_some_and(|m| m.contains("no longer lazy")));
+    assert_eq!(status(&app)[2], Status::Running);
+    app.handle(ch('z'));
+    assert!(sessions(&app)[2].tab.lazy);
+    assert_eq!(status(&app)[2], Status::Running);
+    app.shutdown();
+}
+
+fn esc() -> Event {
+    key(KeyCode::Esc, KeyModifiers::NONE)
+}
+fn backspace() -> Event {
+    key(KeyCode::Backspace, KeyModifiers::NONE)
+}
+fn field(app: &App) -> usize {
+    match app.mode {
+        Mode::Edit { field, .. } => field,
+        _ => panic!("not editing: {:?}", app.mode),
+    }
+}
+
+#[test]
+fn edit_form_changes_names_commands_and_settings() {
+    let (mut app, _rx) = app(r#"{"name":"a","command":"cat"},{"name":"F","tabs":[{"name":"b","command":"cat"}]}"#);
+    // c opens the form on the Name field; Enter starts typing with the
+    // current value, Enter again applies it.
+    for e in [toggle(), ch('c')] {
+        app.handle(e);
+    }
+    assert_eq!(field(&app), 0);
+    app.handle(enter());
+    assert!(matches!(&app.mode, Mode::Edit { input: Some(t), .. } if t == "a"), "{:?}", app.mode);
+    app.handle(backspace());
+    type_text(&mut app, "Editor");
+    app.handle(enter());
+    // Command: an empty command means a shell; changing it asks for a restart.
+    for e in [ch('j'), enter()] {
+        app.handle(e);
+    }
+    for _ in 0.."cat".len() {
+        app.handle(backspace());
+    }
+    type_text(&mut app, "sleep 30");
+    app.handle(enter());
+    assert!(app.message.as_deref().is_some_and(|m| m.contains("Restart")));
+    // Directory and lazy.
+    for e in [ch('j'), enter()] {
+        app.handle(e);
+    }
+    type_text(&mut app, "/sub");
+    app.handle(enter());
+    for e in [ch('j'), enter()] {
+        app.handle(e);
+    }
+    let s = &sessions(&app)[0].tab;
+    assert_eq!((s.name.as_str(), s.command.as_deref()), ("Editor", Some("sleep 30")));
+    assert_eq!(s.cwd, std::env::temp_dir().join("./sub"));
+    assert!(s.lazy);
+    // Esc goes back to Navigation mode on the same row.
+    app.handle(esc());
+    assert_eq!(app.mode, Mode::Navigation { selected: 0, confirm: None });
+
+    // Folder: an empty name is refused and typing goes on; Esc cancels.
+    for e in [ch('j'), ch('c'), enter()] {
+        app.handle(e);
+    }
+    app.handle(backspace());
+    app.handle(enter());
+    assert!(matches!(&app.mode, Mode::Edit { error: Some(_), input: Some(_), .. }), "{:?}", app.mode);
+    type_text(&mut app, " Backend ");
+    app.handle(enter());
+    for e in [ch('j'), ch(' '), esc()] {
+        app.handle(e);
+    }
+    assert_eq!(tree(&app), ["Editor", "Backend[b]"]);
+    let Item::Folder(f) = &app.items[2] else { panic!("no folder") };
+    assert!(f.collapsed, "space toggles Collapsed");
+
+    // o edits the main config: override, navigation key, sidebar, icons.
+    app.handle(ch('o'));
+    for e in [ch('j'), enter()] {
+        app.handle(e);
+    }
+    let ctrl_u = || key(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    app.handle(ctrl_u());
+    type_text(&mut app, "hyper+q");
+    app.handle(enter());
+    assert!(matches!(&app.mode, Mode::Edit { error: Some(_), .. }), "invalid key refused");
+    app.handle(ctrl_u());
+    type_text(&mut app, "ctrl+g");
+    app.handle(enter());
+    assert_eq!(app.nav_key().to_string(), "Ctrl+G", "applies immediately");
+    // Sidebar toggles; icons cycle off -> auto -> on.
+    for e in [ch('j'), enter(), ch('j'), enter(), enter()] {
+        app.handle(e);
+    }
+    assert!(!app.sidebar_visible());
+    assert!(app.icons);
+    // The old navigation key no longer leaves the form; the new one does.
+    app.handle(toggle());
+    assert!(matches!(app.mode, Mode::Edit { .. }));
+    app.handle(key(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    assert_eq!(app.mode, Mode::Terminal);
+    app.shutdown();
+}
+
+fn app_with(sources: &[(&str, &str)], root: PathBuf) -> (App, Receiver<Event>) {
+    let (tx, rx) = channel();
+    let sources = sources
+        .iter()
+        .map(|(file, text)| Source { file: file.to_string(), config: Config::parse(text, &root).unwrap() })
+        .collect();
+    (App::new(sources, root, (100, 30), tx), rx)
+}
+
+#[test]
+fn several_configs_share_the_sidebar_and_save_separately() {
+    let dir = temp_project("configs");
+    let (mut app, _rx) = app_with(
+        &[
+            ("ide.json", r#"{"navigationKey":"ctrl+g","tabs":[{"name":"main","command":"cat"}]}"#),
+            ("ide.local.json", r#"{"navigationKey":"f5","tabs":[{"name":"mine","command":"cat"}]}"#),
+        ],
+        dir.clone(),
+    );
+    let nav = || key(KeyCode::Char('g'), KeyModifiers::CONTROL);
+    assert_eq!(tree(&app), ["main", "--ide.local.json", "mine"]);
+    assert_eq!(app.nav_key().to_string(), "Ctrl+G", "the main config's key applies");
+    // Rows: 0 main, 1 local divider, 2 mine. n on the divider adds to local.
+    for e in [nav(), ch('l'), ch('n')] {
+        app.handle(e);
+    }
+    assert_eq!(tree(&app), ["main", "--ide.local.json", "mine", "Shell"]);
+    // Move "main" into local with d, l (jump to local), p.
+    for e in [nav(), ch('h'), ch('h'), ch('d'), ch('l'), ch('p')] {
+        app.handle(e);
+    }
+    assert_eq!(tree(&app), ["--ide.local.json", "main", "mine", "Shell"]);
+    // s saves only the selected config, to its own file.
+    app.handle(ch('s'));
+    assert!(matches!(&app.mode, Mode::Prompt { text, .. } if text == "ide.local.json"), "{:?}", app.mode);
+    app.handle(enter());
+    let local = Config::parse(&std::fs::read_to_string(dir.join("ide.local.json")).unwrap(), &dir).unwrap();
+    assert_eq!(local.entries.len(), 3);
+    assert_eq!(local.navigation_key.to_string(), "F5", "its own settings are kept");
+    assert!(!dir.join("ide.json").exists());
+
+    // N adds a config at the end; a duplicate name is refused.
+    app.handle(ch('N'));
+    type_text(&mut app, "tools");
+    app.handle(enter());
+    assert_eq!(tree(&app).last().unwrap(), "--ide.tools.json");
+    for e in [ch('N'), ch('t'), ch('o'), ch('o'), ch('l'), ch('s'), enter()] {
+        app.handle(e);
+    }
+    assert!(app.message.as_deref().is_some_and(|m| m.contains("already open")));
+    // A new folder goes to the end of the selected config.
+    for e in [ch('f'), enter()] {
+        app.handle(e);
+    }
+    assert_eq!(tree(&app).last().unwrap(), "Folder[]");
+    // Closing a config stops its sessions; the main config can't be closed.
+    for e in [ch('h'), ch('h'), ch('x'), ch('y')] {
+        app.handle(e);
+    }
+    // A fresh shell in the main config replaces the last session.
+    assert_eq!(tree(&app), ["Shell", "--ide.tools.json", "Folder[]"]);
+    app.shutdown();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn info_panel_and_dividers_are_drawn() {
+    let (mut app, _rx) = app_with(
+        &[
+            ("ide.json", r#"{"icons":"off","tabs":[{"name":"Editor","command":"cat","cwd":"src"}]}"#),
+            ("ide.local.json", r#"{"tabs":[{"name":"F","tabs":[{"name":"Dev","command":"cat","lazy":true}]}]}"#),
+        ],
+        std::env::temp_dir(),
+    );
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 14)).unwrap();
+    let mut screen = |app: &App| {
+        terminal.draw(|frame| ide::ui::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..14).map(|y| (0..90).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>()
+    };
+    app.handle(toggle());
+    let lines = screen(&app);
+    assert!(lines[2].starts_with(">1 Editor"), "{:?}", lines[2]);
+    assert!(lines[3].starts_with("─ local ─"), "{:?}", lines[3]);
+    assert!(lines[4].starts_with(" 2 ▾ F"), "{:?}", lines[4]);
+    assert!(lines[5].starts_with(" 3   Dev") && lines[5].contains('◌'), "{:?}", lines[5]);
+    // The panel hangs to the right of the sidebar, level with the selection.
+    let panel = lines.join("\n");
+    assert!(lines[2][lines[2].find('╭').expect("panel border")..].contains("Editor"), "{panel}");
+    assert!(panel.contains("Command        cat") && panel.contains("Directory      src"), "{panel}");
+    for e in [ch('j'), ch('j'), ch('j')] {
+        app.handle(e);
+    }
+    let panel = screen(&app).join("\n");
+    assert!(panel.contains("Lazy           yes") && panel.contains("not started (lazy)"), "{panel}");
+    assert!(panel.contains("ide.local.json"), "{panel}");
+    app.shutdown();
 }

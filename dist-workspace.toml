@@ -21,3 +21,9 @@ install-updater = false
 tap = "ross-oliveira/homebrew-tap"
 # Publish jobs to run in CI
 publish-jobs = ["homebrew"]
+
+# GitHub's macos-15 arm64 pool was too busy to start the build; macos-26 is
+# the current image. The build host doesn't change the macOS versions the
+# binary supports.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-26"

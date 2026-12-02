@@ -1,6 +1,6 @@
 //! Application state, navigation, session lifecycle and the main loop.
 
-use crate::config::{self, Config, Entry, Icons, Source, Tab};
+use crate::config::{self, Config, Entry, Icons, Layout, Source, Tab};
 use crate::input::{self, KeyBinding};
 use crate::session::{self, Session, Status};
 use crate::ui;
@@ -96,6 +96,8 @@ pub enum Action {
     /// Open the settings of the configuration the row belongs to.
     EditConfig(usize),
     ToggleSidebar,
+    /// Move the tab list to the next layout: left, right, top, bottom.
+    CycleLayout,
     Quit,
 }
 
@@ -120,6 +122,49 @@ pub enum RowKind {
 }
 
 const PROMPT_MAX_CHARS: usize = 64;
+
+/// h/l in a top or bottom bar, which shows one configuration at a time:
+/// they move along it and stop at its ends; j/k switch configurations.
+pub fn bar_move(mode: &mut Mode, down: bool, rows: &[NavRow]) {
+    let Mode::Navigation { selected, .. } = mode else { return };
+    let config = rows.get(*selected).map_or(0, |r| r.config);
+    let next = if down { *selected + 1 } else { selected.wrapping_sub(1) };
+    if rows.get(next).is_some_and(|r| r.config == config) {
+        *selected = next;
+    }
+}
+
+/// Digits in a top or bottom bar, which shows one configuration at a time:
+/// 1-8 pick that configuration's sessions and folders, 0 and 9 go to the
+/// previous and next configuration.
+pub fn bar_digit(mode: &mut Mode, digit: char, rows: &[NavRow]) -> Action {
+    let Mode::Navigation { selected, .. } = mode else { return Action::None };
+    let config = rows.get(*selected).map_or(0, |r| r.config);
+    let start = |c| rows.iter().position(|r| r.config == c);
+    let jump = match digit {
+        '0' => (0..config).rev().find_map(start),
+        '9' => rows.iter().position(|r| r.config > config),
+        _ => {
+            let n = digit as usize - '1' as usize;
+            let numbered = rows.iter().enumerate().filter(|(_, r)| r.config == config && r.kind != RowKind::Config);
+            return match numbered.map(|(i, r)| (i, r.kind)).nth(n) {
+                Some((i, RowKind::Folder { collapsed })) => {
+                    *selected = i;
+                    Action::SetCollapsed(i, !collapsed)
+                }
+                Some((i, _)) => {
+                    *mode = Mode::Terminal;
+                    Action::Activate(i)
+                }
+                None => Action::None,
+            };
+        }
+    };
+    if let Some(r) = jump {
+        *selected = r;
+    }
+    Action::None
+}
 
 /// Applies a key press to the mode. `active_row` is the row showing the
 /// active session. Keys in `Mode::Edit` are handled by the app.
@@ -223,6 +268,7 @@ pub fn navigate(mode: &mut Mode, key: &KeyEvent, nav_key: &KeyBinding, rows: &[N
         KeyCode::Char('z') if kind == Some(RowKind::Session) => (None, Action::ToggleLazy(sel)),
         KeyCode::Char('r') if kind == Some(RowKind::Session) => ask(Confirm::Restart, Action::Restart(sel)),
         KeyCode::Char('b') => (None, Action::ToggleSidebar),
+        KeyCode::Char('L') => (None, Action::CycleLayout),
         KeyCode::Char('q') if rows.iter().any(|r| r.running) => (Some(Confirm::Quit), Action::None),
         KeyCode::Char('q') => (None, Action::Quit),
         KeyCode::Esc => {
@@ -329,6 +375,7 @@ pub struct ConfigHeader {
     pub navigation_key: KeyBinding,
     pub sidebar_visible: bool,
     pub icons: Icons,
+    pub layout: Layout,
     pub overrides: bool,
 }
 
@@ -396,12 +443,12 @@ pub enum FieldId {
     Command,
     Cwd,
     Lazy,
-    Collapsed,
     ConfigName,
     Override,
     NavKey,
     Sidebar,
     Icons,
+    Layout,
 }
 
 impl FieldId {
@@ -481,6 +528,7 @@ impl App {
     pub fn new(sources: Vec<Source>, root: PathBuf, host: (u16, u16), events: SyncSender<Event>) -> App {
         let project = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into());
         let sidebar_visible = sources.first().is_none_or(|s| s.config.sidebar_visible);
+        let layout = sources.first().map_or(Layout::Left, |s| s.config.layout);
         let area = Rect::new(0, 0, host.0, host.1);
         let mut app = App {
             items: Vec::new(),
@@ -493,7 +541,7 @@ impl App {
             quit: false,
             dirty: true,
             root,
-            content_size: ui::pty_size(ui::layout(area, sidebar_visible).content),
+            content_size: ui::pty_size(ui::layout(area, sidebar_visible, layout).content),
             events,
             next_id: 0,
         };
@@ -526,6 +574,7 @@ impl App {
             navigation_key: config.navigation_key,
             sidebar_visible: config.sidebar_visible,
             icons: config.icons,
+            layout: config.layout,
             overrides: config.overrides,
         })
     }
@@ -551,6 +600,16 @@ impl App {
 
     pub fn sidebar_visible(&self) -> bool {
         self.main_config().sidebar_visible
+    }
+
+    /// Where the tab list is drawn, from the main configuration.
+    pub fn layout(&self) -> Layout {
+        self.main_config().layout
+    }
+
+    /// The screen areas for a host terminal of this size.
+    pub fn areas(&self, area: Rect) -> ui::Layout {
+        ui::layout(area, self.sidebar_visible(), self.layout())
     }
 
     /// Starts the active session if it is lazy and has not started yet.
@@ -595,6 +654,11 @@ impl App {
             Item::Config(c) => c,
             _ => unreachable!("config_start points at a header"),
         }
+    }
+
+    /// Indices of the configuration headers, the main one first.
+    pub fn config_starts(&self) -> Vec<usize> {
+        (0..self.items.len()).filter(|&i| matches!(self.items[i], Item::Config(_))).collect()
     }
 
     /// Sessions of the configuration whose header is at `start`.
@@ -708,7 +772,7 @@ impl App {
             .unwrap_or(0)
     }
 
-    fn nav_rows(&self, rows: &[Row]) -> Vec<NavRow> {
+    pub fn nav_rows(&self, rows: &[Row]) -> Vec<NavRow> {
         let starts: Vec<usize> = (0..self.items.len()).filter(|&i| matches!(self.items[i], Item::Config(_))).collect();
         rows.iter()
             .map(|&row| {
@@ -759,6 +823,7 @@ impl App {
             navigation_key: header.navigation_key,
             sidebar_visible: header.sidebar_visible,
             icons: header.icons,
+            layout: header.layout,
             overrides: header.overrides,
             entries,
         }
@@ -791,7 +856,7 @@ impl App {
     /// Resizes the active session to the content area of a host terminal of
     /// the given size. Hidden sessions are resized when they are activated.
     pub fn sync_size(&mut self, area: Rect) {
-        self.content_size = ui::pty_size(ui::layout(area, self.sidebar_visible()).content);
+        self.content_size = ui::pty_size(self.areas(area).content);
         let ((rows, cols), active) = (self.content_size, self.active);
         if let Some(s) = self.sessions_mut().find(|s| s.id == active) {
             s.resize(rows, cols);
@@ -849,7 +914,22 @@ impl App {
         let nav_rows = self.nav_rows(&rows);
         let before = self.mode.clone();
         let (nav_key, active_row) = (self.nav_key(), self.active_row(&rows));
-        let action = navigate(&mut self.mode, key, &nav_key, &nav_rows, active_row);
+        // A bar runs sideways and shows one configuration at a time: h/l
+        // move along it, j/k switch configurations (like 9/0), and digits
+        // count within it.
+        let bar = matches!(self.mode, Mode::Navigation { confirm: None, .. })
+            && self.layout().is_bar()
+            && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let action = match key.code {
+            KeyCode::Char('h' | 'l') | KeyCode::Left | KeyCode::Right if bar => {
+                bar_move(&mut self.mode, matches!(key.code, KeyCode::Char('l') | KeyCode::Right), &nav_rows);
+                Action::None
+            }
+            KeyCode::Char('j') | KeyCode::Down if bar => bar_digit(&mut self.mode, '9', &nav_rows),
+            KeyCode::Char('k') | KeyCode::Up if bar => bar_digit(&mut self.mode, '0', &nav_rows),
+            KeyCode::Char(c @ '0'..='9') if bar && key.modifiers.is_empty() => bar_digit(&mut self.mode, c, &nav_rows),
+            _ => navigate(&mut self.mode, key, &nav_key, &nav_rows, active_row),
+        };
         self.dirty |= self.mode != before;
         if action != Action::None && action != Action::Forward {
             self.dirty = true;
@@ -960,6 +1040,12 @@ impl App {
                 let c = self.main_config_mut();
                 c.sidebar_visible = !c.sidebar_visible;
             }
+            Action::CycleLayout => {
+                let c = self.main_config_mut();
+                c.layout = c.layout.next();
+                let name = c.layout.name();
+                self.message = Some(format!("Layout: {name} (L: next; saving the main config keeps it)"));
+            }
             Action::Quit => self.quit = true,
         }
         self.start_active();
@@ -1028,10 +1114,9 @@ impl App {
                     field(FieldId::Lazy, "Lazy", yes_no(s.tab.lazy), String::new()),
                 ]
             }
-            (Row::Folder(_), Some(Item::Folder(f))) => vec![
-                field(FieldId::Name, "Name", f.name.clone(), f.name.clone()),
-                field(FieldId::Collapsed, "Collapsed", yes_no(f.collapsed), String::new()),
-            ],
+            (Row::Folder(_), Some(Item::Folder(f))) => {
+                vec![field(FieldId::Name, "Name", f.name.clone(), f.name.clone())]
+            }
             (Row::Config(_), Some(Item::Config(c))) => {
                 let mut fields = Vec::new();
                 if c.file != config::FILE_NAME {
@@ -1046,9 +1131,10 @@ impl App {
                 fields.extend([
                     field(FieldId::Override, "Override", yes_no(c.overrides), String::new()),
                     field(FieldId::NavKey, "Navigation key", key.clone(), key),
+                    field(FieldId::Layout, "Layout", c.layout.name().into(), String::new()),
                     field(
                         FieldId::Sidebar,
-                        "Sidebar",
+                        "Tab list",
                         if c.sidebar_visible { "shown" } else { "hidden" }.into(),
                         String::new(),
                     ),
@@ -1146,11 +1232,7 @@ impl App {
             })
             .collect();
         match self.items.get_mut(i) {
-            Some(Item::Folder(f)) => match id {
-                FieldId::Name => f.name = name()?,
-                FieldId::Collapsed => f.collapsed = !f.collapsed,
-                _ => {}
-            },
+            Some(Item::Folder(f)) if id == FieldId::Name => f.name = name()?,
             Some(Item::Config(c)) => match id {
                 FieldId::ConfigName => {
                     let file = config::section_file(text)?;
@@ -1168,6 +1250,7 @@ impl App {
                     c.navigation_key = KeyBinding::parse(text).ok_or("examples: ctrl+g, alt+n, f12")?;
                 }
                 FieldId::Sidebar => c.sidebar_visible = !c.sidebar_visible,
+                FieldId::Layout => c.layout = c.layout.next(),
                 FieldId::Icons => {
                     c.icons = match c.icons {
                         Icons::Auto => Icons::On,

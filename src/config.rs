@@ -11,6 +11,8 @@ pub struct Config {
     pub navigation_key: KeyBinding,
     pub sidebar_visible: bool,
     pub icons: Icons,
+    /// Where the list of tabs is drawn.
+    pub layout: Layout,
     /// When set, this configuration is opened on its own, without the others.
     pub overrides: bool,
     /// Top-level sidebar entries in order.
@@ -23,6 +25,7 @@ impl Default for Config {
             navigation_key: KeyBinding::parse(DEFAULT_KEY).expect("valid default key"),
             sidebar_visible: true,
             icons: Icons::Auto,
+            layout: Layout::Left,
             overrides: false,
             entries: Vec::new(),
         }
@@ -91,6 +94,41 @@ impl Icons {
     }
 }
 
+/// Where the list of tabs goes: a sidebar on the left or right, or a bar
+/// along the top or bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Layout {
+    #[default]
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Layout {
+    pub const ALL: [Layout; 4] = [Layout::Left, Layout::Right, Layout::Top, Layout::Bottom];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Layout::Left => "left",
+            Layout::Right => "right",
+            Layout::Top => "top",
+            Layout::Bottom => "bottom",
+        }
+    }
+
+    /// A bar along the top or bottom rather than a sidebar.
+    pub fn is_bar(self) -> bool {
+        matches!(self, Layout::Top | Layout::Bottom)
+    }
+
+    /// The next layout in `ALL`, wrapping around.
+    pub fn next(self) -> Layout {
+        let i = Layout::ALL.iter().position(|&l| l == self).unwrap_or(0);
+        Layout::ALL[(i + 1) % Layout::ALL.len()]
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawConfig {
@@ -100,6 +138,8 @@ struct RawConfig {
     sidebar_visible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     icons: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: Option<String>,
     #[serde(rename = "override", skip_serializing_if = "Option::is_none")]
     overrides: Option<bool>,
     #[serde(default)]
@@ -181,6 +221,12 @@ impl Config {
             Some("off") => Icons::Off,
             Some(other) => return Err(format!("invalid icons {other:?} (expected \"auto\", \"on\" or \"off\")")),
         };
+        let layout = match raw.layout.as_deref() {
+            None => Layout::Left,
+            Some(text) => Layout::ALL.into_iter().find(|l| l.name() == text).ok_or_else(|| {
+                format!("invalid layout {text:?} (expected \"left\", \"right\", \"top\" or \"bottom\")")
+            })?,
+        };
 
         let mut entries = Vec::new();
         for (i, raw_tab) in raw.tabs.into_iter().enumerate() {
@@ -216,6 +262,7 @@ impl Config {
             navigation_key,
             sidebar_visible: raw.sidebar_visible.unwrap_or(true),
             icons,
+            layout,
             overrides: raw.overrides.unwrap_or(false),
             entries,
         })
@@ -245,6 +292,7 @@ impl Config {
                 Icons::On => Some("on".into()),
                 Icons::Off => Some("off".into()),
             },
+            layout: (self.layout != Layout::Left).then(|| self.layout.name().into()),
             tabs: self
                 .entries
                 .iter()
@@ -465,6 +513,7 @@ mod tests {
             (r#"{"tabs":[{"name":"f","tabs":[{"name":""}]}]}"#, "\"name\" must not be empty"),
             (r#"{"navigationKey":"hyper+q"}"#, "invalid navigationKey"),
             (r#"{"icons":"maybe"}"#, "invalid icons"),
+            (r#"{"layout":"middle"}"#, "invalid layout"),
             (r#"{"sidebarVisible":"yes"}"#, "invalid type"),
             (r#"{"tab":[]}"#, "unknown field"),
         ];
@@ -478,7 +527,7 @@ mod tests {
     fn saved_config_round_trips() {
         for key in ["ctrl+space", "ctrl+g", "alt+n", "f12", "ctrl+shift+x"] {
             let text = format!(
-                r#"{{"navigationKey":"{key}","sidebarVisible":false,"icons":"off","tabs":[
+                r#"{{"navigationKey":"{key}","sidebarVisible":false,"icons":"off","layout":"bottom","tabs":[
                     {{"name":"Editor","command":"nvim .","lazy":true}},
                     {{"name":"Web","tabs":[{{"name":"Dev","command":"pnpm dev","cwd":"./apps/web"}},{{"name":"Shell"}}]}},
                     {{"name":"Up","command":"ls","cwd":"../other"}},
@@ -490,10 +539,23 @@ mod tests {
             assert_eq!(again.entries, c.entries, "{json}");
             assert_eq!(again.navigation_key, c.navigation_key);
             assert_eq!(again.icons, Icons::Off);
+            assert_eq!(again.layout, Layout::Bottom);
             assert!(!again.sidebar_visible);
             assert!(json.contains(r#""cwd": "apps/web""#), "{json}");
             assert!(!json.contains("\"cwd\": \"\""), "{json}");
         }
+    }
+
+    #[test]
+    fn layouts() {
+        assert_eq!(parse("{}").unwrap().layout, Layout::Left);
+        for layout in Layout::ALL {
+            let c = parse(&format!(r#"{{"layout":"{}"}}"#, layout.name())).unwrap();
+            assert_eq!(c.layout, layout);
+            // The default is left out when saving.
+            assert_eq!(c.to_json(Path::new("/")).contains("layout"), layout != Layout::Left);
+        }
+        assert_eq!(Layout::Bottom.next(), Layout::Left);
     }
 
     #[test]

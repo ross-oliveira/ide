@@ -613,12 +613,11 @@ fn edit_form_changes_names_commands_and_settings() {
     assert!(matches!(&app.mode, Mode::Edit { error: Some(_), input: Some(_), .. }), "{:?}", app.mode);
     type_text(&mut app, " Backend ");
     app.handle(enter());
-    for e in [ch('j'), ch(' '), esc()] {
+    // A folder's only field is its name; j stays on it.
+    for e in [ch('j'), esc()] {
         app.handle(e);
     }
     assert_eq!(tree(&app), ["Editor", "Backend[b]"]);
-    let Item::Folder(f) = &app.items[2] else { panic!("no folder") };
-    assert!(f.collapsed, "space toggles Collapsed");
 
     // o edits the main config: override, navigation key, sidebar, icons.
     app.handle(ch('o'));
@@ -634,10 +633,11 @@ fn edit_form_changes_names_commands_and_settings() {
     type_text(&mut app, "ctrl+g");
     app.handle(enter());
     assert_eq!(app.nav_key().to_string(), "Ctrl+G", "applies immediately");
-    // Sidebar toggles; icons cycle off -> auto -> on.
-    for e in [ch('j'), enter(), ch('j'), enter(), enter()] {
+    // Layout cycles, the tab list toggles; icons cycle off -> auto -> on.
+    for e in [ch('j'), enter(), ch('j'), enter(), ch('j'), enter(), enter()] {
         app.handle(e);
     }
+    assert_eq!(app.layout(), ide::config::Layout::Right);
     assert!(!app.sidebar_visible());
     assert!(app.icons);
     // The old navigation key no longer leaves the form; the new one does.
@@ -744,5 +744,79 @@ fn info_panel_and_dividers_are_drawn() {
     let panel = screen(&app).join("\n");
     assert!(panel.contains("Lazy           yes") && panel.contains("not started (lazy)"), "{panel}");
     assert!(panel.contains("ide.local.json"), "{panel}");
+    app.shutdown();
+}
+
+#[test]
+fn bar_layout_shows_one_config() {
+    let (mut app, _rx) = app_with(
+        &[
+            (
+                "ide.json",
+                r#"{"icons":"off","layout":"bottom","tabs":[{"name":"Editor","command":"cat"},
+                    {"name":"F","tabs":[{"name":"Dev","command":"cat","lazy":true}]}]}"#,
+            ),
+            ("ide.local.json", r#"{"tabs":[{"name":"Loc","command":"cat","lazy":true}]}"#),
+            ("ide.zz.json", r#"{"tabs":[{"name":"Z","command":"cat","lazy":true}]}"#),
+        ],
+        std::env::temp_dir(),
+    );
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 14)).unwrap();
+    let mut screen = |app: &App| {
+        terminal.draw(|frame| ide::ui::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..14).map(|y| (0..90).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>()
+    };
+    // The rule names the next config at its end; below it the mode badge
+    // and the shown config's tabs, numbered from 1, replace the status line.
+    let lines = screen(&app);
+    assert!(lines[12].starts_with("─ ide · ") && lines[12].ends_with(" local › 9 ─"), "{lines:#?}");
+    assert!(lines[13].starts_with(" TERMINAL  main: 1 Editor ●  2 ▾ F [ 3 Dev ◌ ]"), "{:?}", lines[13]);
+
+    // A bar runs sideways: h/l move within the shown config and stop at its
+    // ends; j jumps to the next config.
+    app.handle(toggle());
+    app.handle(ch('l'));
+    assert_eq!(selected(&app), 1);
+    for _ in 0..5 {
+        app.handle(ch('l'));
+    }
+    assert_eq!(selected(&app), 2, "l stops at the last row of main");
+    for _ in 0..3 {
+        app.handle(ch('h'));
+    }
+    assert_eq!(selected(&app), 0, "h stops at the first row");
+    app.handle(ch('j'));
+    assert_eq!(app.row_name(app.rows()[selected(&app)]), "local");
+    let lines = screen(&app);
+    assert!(lines[12].starts_with("─ 0 ‹ main ─ h/l: move") && lines[12].ends_with(" zz › 9 ─"), "{:?}", lines[12]);
+    assert!(lines[13].starts_with(" NAVIGATE  local: 1 Loc ◌"), "{:?}", lines[13]);
+    // 9 and 0 go to the next and previous config; digits count within it.
+    app.handle(ch('9'));
+    assert_eq!(app.row_name(app.rows()[selected(&app)]), "zz");
+    app.handle(ch('0'));
+    app.handle(ch('0'));
+    assert_eq!(selected(&app), 0);
+    app.handle(ch('k'));
+    assert_eq!(selected(&app), 0, "nothing before main");
+    // The info panel sits above the bar; a question takes the tab line.
+    let lines = screen(&app);
+    assert!(lines[11].contains('╰') && lines[12].starts_with("─ h/l: move"), "{lines:#?}");
+    assert!(lines.join("\n").contains("Command        cat"), "{lines:#?}");
+    app.handle(ch('q'));
+    assert!(screen(&app)[13].starts_with(" CONFIRM "), "quit asks on the tab line");
+    app.handle(ch('n'));
+    app.handle(ch('9'));
+    app.handle(ch('1'));
+    assert_eq!(app.mode, Mode::Terminal);
+    assert_eq!(app.active_session().tab.name, "Loc");
+
+    // L cycles the layout: bottom -> left, where j moves down the sidebar.
+    app.handle(toggle());
+    app.handle(ch('L'));
+    assert_eq!(app.layout(), ide::config::Layout::Left);
+    let before = selected(&app);
+    app.handle(ch('j'));
+    assert_eq!(selected(&app), before + 1);
     app.shutdown();
 }

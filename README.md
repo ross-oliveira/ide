@@ -1,5 +1,22 @@
 # ide
 
+## Why
+
+`ide` grew out of how I used to organize my work in tmux. Every project got
+the same few windows: Neovim, lazygit and a coding agent, plus whatever that
+project needs, such as a Vite, Bun or Node.js server or a Sanity CMS studio.
+
+Opening all of that by hand every time got old, so I started keeping an
+`ide.sh` in each project that launched tmux with the right windows. It
+worked, but tmux's keybindings are awkward for this: there is no easy way
+to jump past the ninth window, and no folders or nesting. `ide.sh` was also
+just my own convention, not something anyone else could pick up.
+
+So I built `ide`: a simple terminal multiplexer that reads its layout from
+an `ide.json` in the project, with Neovim-inspired navigation.
+
+## What it is
+
 A small, keyboard-only terminal multiplexer and project launcher. Run `ide` in
 a project directory and it opens the terminal sessions listed in `ide.json`
 (editor, git UI, dev server, shell, …) side by side with a sidebar. Every
@@ -89,7 +106,8 @@ See [`examples/ide.json`](examples/ide.json):
 | `tabs` | one shell | Ordered list of tabs and folders. A tab has a non-empty `name`, an optional `command` (omitted: an interactive shell), an optional `cwd`, relative to the project directory, and `lazy` (default `false`): a lazy tab's command only starts when the tab is first opened. |
 | folder | | An entry with `tabs` is a folder: a non-empty `name`, its own `tabs` (folders do not nest) and `collapsed` (default `false`). Folders take no `command`, `cwd` or `lazy`. |
 | `navigationKey` | `ctrl+space` | Key that toggles Navigation mode: `ctrl+`/`alt+`/`shift+` plus a character, `space` or `f1`–`f12`. A bare printable key is rejected. |
-| `sidebarVisible` | `true` | Whether the sidebar is shown at startup. |
+| `layout` | `left` | Where the tabs are listed: `left` or `right` (a sidebar), `top` or `bottom` (a one-line bar showing one config at a time). See [Layouts](#layouts). |
+| `sidebarVisible` | `true` | Whether the tab list (sidebar or bar) is shown at startup. |
 | `icons` | `auto` | Nerd Font folder and terminal icons in the sidebar: `on`, `off`, or `auto`, which shows them in terminals that bundle the Nerd Font symbols (kitty, WezTerm, Ghostty). Use `on` if your terminal font is a Nerd Font. |
 | `override` | `false` | Open this config on its own, ignoring the others (see below). |
 
@@ -98,12 +116,12 @@ See [`examples/ide.json`](examples/ide.json):
 Besides `ide.json`, every `ide.<name>.json` in the project directory is
 opened too, for example a personal, git-ignored `ide.local.json`. Its tabs
 and folders come below those of `ide.json`, under a divider showing its name
-(`local`). `ide.json` is the main config: its `navigationKey`, `sidebarVisible`
-and `icons` apply. If there is no `ide.json`, the main config starts empty and
+(`local`). `ide.json` is the main config: its `navigationKey`, `layout`,
+`sidebarVisible` and `icons` apply. If there is no `ide.json`, the main config starts empty and
 is saved to `ide.json`.
 
-A config with `"override": true` is opened alone, and its own key, sidebar and
-icon settings apply. If several configs set `override`, `ide` asks at startup
+A config with `"override": true` is opened alone, and its own key, layout,
+tab list and icon settings apply. If several configs set `override`, `ide` asks at startup
 which one to open (`j`/`k`, Enter; Esc quits) before starting anything.
 
 Without any configuration, or when no config has a tab, a single shell is
@@ -140,6 +158,7 @@ by `ide` and never reach a session:
 | --- | --- |
 | `j` / `k`, Down / Up | Move the selection |
 | `h` / `l`, Left / Right | Jump to the start of this config (or else the previous one) / to the next config |
+| | In a `top` or `bottom` bar, `h`/`l` and `j`/`k` swap and digits differ (see [Layouts](#layouts)) |
 | `Enter` | Open the selected session, collapse / expand the selected folder, or edit the selected config |
 | `1`–`9` | Open that row's session, or collapse / expand that row's folder |
 | `n` | New shell in the project directory: inside the selected folder if it is expanded, otherwise at the end of the selected config |
@@ -154,7 +173,8 @@ by `ide` and never reach a session:
 | `p` / `P` | Paste below / above the selection |
 | `z` | Toggle lazy start for the selected session |
 | `s` | Save the selected config (see below) |
-| `b` | Toggle the sidebar |
+| `b` | Toggle the tab list |
+| `L` | Next layout: left, right, top, bottom (keep it by saving the main config) |
 | `q` | Quit (asks first if sessions are running) |
 | `Esc` / navigation key | Back to Terminal mode |
 
@@ -168,11 +188,11 @@ key) are typed in: Enter applies, Esc cancels. The rest toggle or cycle.
 | Edit | Fields |
 | --- | --- |
 | Session | Name, Command (empty: an interactive shell), Directory (relative to the project; `.` is the project), Lazy |
-| Folder | Name, Collapsed |
-| Config | Name (not for `ide.json`; renaming `local` to `mine` saves to `ide.mine.json`, the old file stays), Override, Navigation key, Sidebar, Icons |
+| Folder | Name |
+| Config | Name (not for `ide.json`; renaming `local` to `mine` saves to `ide.mine.json`, the old file stays), Override, Navigation key, Layout, Tab list, Icons |
 
 A new command or directory applies when the session next starts (`r`).
-Navigation key, sidebar and icon changes to the main config apply at once;
+Navigation key, layout, tab list and icon changes to the main config apply at once;
 `override` applies the next time `ide` starts. Nothing is written until you
 save with `s`.
 
@@ -207,6 +227,41 @@ columns) the sidebar is hidden automatically.
 Sidebar glyphs: `>` active session (on a collapsed folder: it is inside),
 `─ name ─` start of a config, `▾`/`▸` expanded/collapsed folder (with icons: an open/closed folder icon), `◌` lazy, not started yet, `●` running, `○` exited, `✗` failed to
 start. The status line shows the mode, shortcuts and why a session stopped.
+
+### Layouts
+
+`layout` (or `L` while navigating, or the Layout field of the main config)
+puts the tab list in a sidebar on the `left` (the default) or `right`, or in
+a bar along the `top` or `bottom`:
+
+```
+ ⋮ (the active session)
+─ 0 ‹ main ✗ ─ ide · my-project · Ctrl+Space: navigate ─────── zz › 9 ─
+ TERMINAL  local: 1 Notes ●  2 ▾ Web [ 3 Dev ●  4 Shell ● ]
+```
+
+A bar is two lines. The tab line takes the place of the status line: the
+mode, then the tabs of one config, the one holding the active session (or
+the selection while navigating). An expanded folder's sessions follow it in
+brackets, and the line scrolls sideways to keep the selection in view. A
+prompt, the edit form's hints or a question take over the tab line while
+they are open. The rule above it (below it for `top`) names the previous
+and next configs at its ends, with a `✗` or `○` when a session on that side
+failed or exited, and shows messages, the keys or why the active session
+stopped in between.
+
+Since a bar runs sideways and shows one config at a time, its keys differ
+from the sidebar's:
+
+| Key | In a bar |
+| --- | --- |
+| `h` / `l`, Left / Right | Previous / next tab of the config shown (stops at its ends) |
+| `j` / `k`, Down / Up | Next / previous config |
+| `1`–`8` | Open that session or fold that folder of the config shown (each config numbers from 1) |
+| `0` / `9` | Previous / next config |
+
+Everything else is the same, and the info panel sits above (or below) the
+bar, by the selected tab.
 
 **Ctrl+Space caveats:** most terminals send Ctrl+Space as a NUL byte, which
 `ide` understands. Some do not: macOS may reserve Ctrl+Space for switching
@@ -307,7 +362,7 @@ src/
   app.rs      app state (configs, folders, sessions), navigation state machine, edit form, session lifecycle, main loop
   session.rs  PTY spawning, reader/writer threads, query replies, process-group shutdown
   input.rs    navigation key bindings and key/paste encoding
-  ui.rs       layout, terminal rendering, sidebar, info/edit panel, override picker and status line
+  ui.rs       layout, terminal rendering, sidebar and bar, info/edit panel, override picker and status line
 ```
 
 The main loop owns all state. Keyboard input, signals and PTY output (one

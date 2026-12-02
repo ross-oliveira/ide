@@ -1,6 +1,7 @@
 //! Layout and rendering.
 
-use crate::app::{App, Clipboard, Confirm, Item, Mode, Prompt, Row};
+use crate::app::{App, Clipboard, Confirm, Item, Mode, Prompt, Row, RowKind};
+use crate::config;
 use crate::session::Status;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -9,29 +10,58 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 pub const SIDEBAR_WIDTH: u16 = 22;
 /// The sidebar is only docked when the terminal keeps at least this many
 /// columns; otherwise it is hidden (and shown as an overlay while navigating).
 pub const MIN_CONTENT_WIDTH: u16 = 20;
+/// Likewise for a bar: the rows the content must keep.
+pub const MIN_CONTENT_HEIGHT: u16 = 5;
 
 pub struct Layout {
     pub content: Rect,
-    pub sidebar: Option<Rect>,
+    /// The docked tab list (sidebar or bar), if shown.
+    pub tabs: Option<Rect>,
+    /// Where the tab list goes over the content when it is not docked.
+    pub overlay: Rect,
     pub status: Rect,
 }
 
-pub fn layout(area: Rect, sidebar_visible: bool) -> Layout {
+/// Splits the screen. A docked top or bottom bar is two lines: a rule next
+/// to the content, and the mode badge with the tabs, which takes the place
+/// of the status line.
+pub fn layout(area: Rect, visible: bool, position: config::Layout) -> Layout {
+    if position.is_bar() && visible && area.height >= 2 + MIN_CONTENT_HEIGHT {
+        let top = position == config::Layout::Top;
+        // A top bar keeps an empty line between its rule and the content.
+        let height = if top { 3 } else { 2 };
+        let tabs = Rect { y: if top { area.y } else { area.y + area.height - height }, height, ..area };
+        let status = Rect { y: if top { area.y } else { area.y + area.height - 1 }, height: 1, ..area };
+        let content = Rect { y: if top { area.y + height } else { area.y }, height: area.height - height, ..area };
+        return Layout { content, tabs: Some(tabs), overlay: tabs, status };
+    }
     let status_height = u16::from(area.height >= 2);
     let main = Rect { height: area.height - status_height, ..area };
     let status = Rect { y: area.y + main.height, height: status_height, ..area };
-    if sidebar_visible && area.width >= SIDEBAR_WIDTH + MIN_CONTENT_WIDTH {
-        let sidebar = Rect { width: SIDEBAR_WIDTH, ..main };
-        let content = Rect { x: main.x + SIDEBAR_WIDTH, width: main.width - SIDEBAR_WIDTH, ..main };
-        Layout { content, sidebar: Some(sidebar), status }
-    } else {
-        Layout { content: main, sidebar: None, status }
+    if position.is_bar() {
+        // Hidden or no room: shown over the content while navigating, by the
+        // status line.
+        let height = 2.min(main.height);
+        let y = if position == config::Layout::Top { main.y } else { main.y + main.height - height };
+        return Layout { content: main, tabs: None, overlay: Rect { y, height, ..main }, status };
     }
+    let width = SIDEBAR_WIDTH.min(main.width);
+    let x = if position == config::Layout::Right { main.x + main.width - width } else { main.x };
+    let tabs = Rect { x, width, ..main };
+    if !(visible && main.width >= SIDEBAR_WIDTH + MIN_CONTENT_WIDTH) {
+        return Layout { content: main, tabs: None, overlay: tabs, status };
+    }
+    let content = match position {
+        config::Layout::Right => Rect { width: main.width - tabs.width, ..main },
+        _ => Rect { x: main.x + tabs.width, width: main.width - tabs.width, ..main },
+    };
+    Layout { content, tabs: Some(tabs), overlay: tabs, status }
 }
 
 /// PTY size (rows, cols) for a content area, never zero.
@@ -41,24 +71,44 @@ pub fn pty_size(content: Rect) -> (u16, u16) {
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    let l = layout(area, app.sidebar_visible());
+    let l = app.areas(area);
     let screen = app.active_session().parser.screen();
 
     render_screen(screen, l.content, frame.buffer_mut());
 
     let navigating = app.mode != Mode::Terminal;
-    let sidebar = l.sidebar.or_else(|| navigating.then(|| Rect { width: SIDEBAR_WIDTH.min(area.width), ..l.content }));
+    let tabs = l.tabs.or_else(|| navigating.then_some(l.overlay));
     let rows = app.rows();
     let mut cursor = None;
-    if let Some(rect) = sidebar {
-        let scroll = sidebar_scroll(app, &rows, rect);
+    // A docked bar's tab line doubles as the status line, except while a
+    // prompt, form or question needs it.
+    let merged = app.layout().is_bar() && l.tabs.is_some();
+    let status_needed = matches!(app.mode, Mode::Prompt { .. } | Mode::Edit { .. })
+        || matches!(app.mode, Mode::Navigation { confirm: Some(_), .. });
+    if let Some(rect) = tabs {
         frame.render_widget(Clear, rect);
-        frame.render_widget(sidebar_widget(app, &rows, rect, scroll), rect);
+        let anchor = if app.layout().is_bar() {
+            bar(frame, app, &rows, rect, merged)
+        } else {
+            let scroll = sidebar_scroll(app, &rows, rect);
+            frame.render_widget(sidebar_widget(app, &rows, rect, scroll), rect);
+            // Level with the selected row: title, gap line, then the rows.
+            let y = rect.y + (2 + app.selected_row()).saturating_sub(scroll) as u16;
+            match app.layout() {
+                config::Layout::Right => Anchor::Left { x: rect.x, y },
+                _ => Anchor::Right { x: rect.x + rect.width - 1, y },
+            }
+        };
         if navigating {
-            cursor = info_panel(frame, app, &rows, rect, scroll, l.status.y);
+            // The panel may cover the content, not a bar or the status line.
+            let bounds = if merged { l.content } else { Rect { height: l.status.y - area.y, ..area } };
+            cursor = info_panel(frame, app, &rows, anchor, bounds);
         }
     }
-    frame.render_widget(Paragraph::new(status_line(app)), l.status);
+    if !merged || status_needed {
+        frame.render_widget(Clear, l.status);
+        frame.render_widget(Paragraph::new(status_line(app)), l.status);
+    }
 
     if let Mode::Prompt { prompt, text, .. } = &app.mode {
         let (badge, label) = prompt_labels(*prompt);
@@ -146,7 +196,7 @@ fn status_glyph(status: &Status) -> (char, Color) {
 
 fn sidebar_widget<'a>(app: &'a App, rows: &[Row], rect: Rect, scroll: usize) -> Paragraph<'a> {
     let selected = selected_row(app);
-    // Columns left of the right border.
+    // Columns beside the border.
     let inner = usize::from(rect.width.saturating_sub(1));
     let icon = |glyph| if app.icons { glyph } else { "" };
     // The empty first line keeps a gap between the title and the list.
@@ -219,24 +269,259 @@ fn sidebar_widget<'a>(app: &'a App, rows: &[Row], rect: Rect, scroll: usize) -> 
         lines.push(line);
     }
     let title = format!(" ide · {} ", app.project);
+    // The border faces the content.
+    let border = if app.layout() == config::Layout::Right { Borders::LEFT } else { Borders::RIGHT };
     Paragraph::new(lines)
         .scroll((scroll.min(usize::from(u16::MAX)) as u16, 0))
-        .block(Block::new().borders(Borders::RIGHT).title(truncate(&title, usize::from(rect.width))))
+        .block(Block::new().borders(border).title(truncate(&title, usize::from(rect.width))))
+}
+
+/// Drops the first `skip` columns of a run of styled text.
+fn skip_columns(parts: Vec<(String, Style)>, mut skip: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    for (text, style) in parts {
+        if skip == 0 {
+            out.push(Span::styled(text, style));
+            continue;
+        }
+        let mut kept = String::new();
+        for c in text.chars() {
+            if skip > 0 {
+                skip = skip.saturating_sub(c.width().unwrap_or(0));
+            } else {
+                kept.push(c);
+            }
+        }
+        if !kept.is_empty() {
+            out.push(Span::styled(kept, style));
+        }
+    }
+    out
+}
+
+/// The worst state among sessions, for the hints at the ends of a bar: a
+/// failed or exited session in a configuration that is not shown.
+fn trouble<'a>(sessions: impl Iterator<Item = &'a crate::session::Session>) -> Option<(char, Color)> {
+    let mut worst = None;
+    for s in sessions {
+        match s.status {
+            Status::Failed(_) => return Some(status_glyph(&s.status)),
+            Status::Exited(_) => worst = Some(status_glyph(&s.status)),
+            _ => {}
+        }
+    }
+    worst
+}
+
+/// What the rule of a docked bar says between its ends: a message, why the
+/// active session stopped, or the keys.
+fn rule_text(app: &App) -> String {
+    if let Some(message) = &app.message {
+        return message.clone();
+    }
+    let key = app.nav_key().to_string();
+    match &app.mode {
+        Mode::Terminal => match &app.active_session().status {
+            Status::Exited(why) | Status::Failed(why) => {
+                format!("{} stopped: {why} · {key} r: restart", app.active_session().tab.name)
+            }
+            _ => format!("ide · {} · {key}: navigate", app.project),
+        },
+        _ => "h/l: move  j/k or 0/9: config  Enter/1-8: open  n/f/N: new  c: edit  o: settings  x: close  \
+              r: restart  d/y/p: move  z: lazy  s: save  b: hide  L: layout  q: quit"
+            .into(),
+    }
+}
+
+/// The TERMINAL or NAVIGATE badge.
+fn mode_badge(app: &App) -> Span<'static> {
+    let (text, color) =
+        if app.mode == Mode::Terminal { (" TERMINAL ", Color::Blue) } else { (" NAVIGATE ", Color::Yellow) };
+    Span::styled(text, Style::new().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD))
+}
+
+/// Draws the tab list as a bar of two lines: a rule next to the content and
+/// a line with the tabs of one configuration, the one holding the selection
+/// (or the active session). The rule's ends name the previous and next
+/// configurations, reached with 0 and 9. Folders show their open contents in
+/// brackets. When `merged`, the tab line also is the status line and starts
+/// with the mode badge. Returns where the info panel hangs from.
+fn bar(frame: &mut Frame, app: &App, rows: &[Row], rect: Rect, merged: bool) -> Anchor {
+    let top = app.layout() == config::Layout::Top;
+    let (line_y, rule_y) = if top { (rect.y, rect.y + 1) } else { (rect.y + 1, rect.y) };
+    // The panel goes beside the rule, leaving its hints and messages visible.
+    let anchor = |x| {
+        if top {
+            Anchor::Below { x, y: rect.y + rect.height }
+        } else {
+            Anchor::Above { x, y: rule_y.saturating_sub(1) }
+        }
+    };
+    if rect.height < 2 {
+        return anchor(rect.x);
+    }
+    let inner = Rect { y: line_y, height: 1, ..rect };
+
+    let selected = selected_row(app);
+    let focus = selected.unwrap_or_else(|| app.active_row(rows));
+    let nav = app.nav_rows(rows);
+    let shown = nav.get(focus).map_or(0, |r| r.config);
+    let starts = app.config_starts();
+    let name = |c: usize| match &app.items[starts[c]] {
+        Item::Config(h) if c == 0 && h.file == config::FILE_NAME => "main",
+        Item::Config(h) => h.title(),
+        _ => "",
+    };
+    let dim = Style::new().fg(Color::DarkGray);
+
+    // The rule: "─ 0 ‹ main ✗ ── text ── local › 9 ─", with a glyph when a
+    // session on that side failed or exited.
+    let mut left: Vec<(String, Style)> = vec![("─".into(), dim)];
+    if shown > 0 {
+        left.push((format!(" 0 ‹ {}", name(shown - 1)), dim));
+        if let Some((glyph, color)) = trouble(starts[..shown].iter().flat_map(|&s| app.config_sessions(s))) {
+            left.push((format!(" {glyph}"), Style::new().fg(color)));
+        }
+        left.push((" ─".into(), dim));
+    }
+    let mut right: Vec<(String, Style)> = Vec::new();
+    if shown + 1 < starts.len() {
+        right.push((" ".into(), dim));
+        if let Some((glyph, color)) = trouble(starts[shown + 1..].iter().flat_map(|&s| app.config_sessions(s))) {
+            right.push((format!("{glyph} "), Style::new().fg(color)));
+        }
+        right.push((format!("{} › 9 ", name(shown + 1)), dim));
+    }
+    right.push(("─".into(), dim));
+    let ends = |parts: &[(String, Style)]| parts.iter().map(|(t, _)| t.width()).sum::<usize>();
+    let fill = usize::from(rect.width).saturating_sub(ends(&left) + ends(&right));
+    let text = truncate(&rule_text(app), fill.saturating_sub(4));
+    let text_style = if app.message.is_some() { Style::new() } else { dim };
+    let mut rule: Vec<Span> = left.into_iter().map(|(t, s)| Span::styled(t, s)).collect();
+    rule.push(Span::styled(" ", dim));
+    rule.push(Span::styled(text.clone(), text_style));
+    rule.push(Span::styled(format!(" {}", "─".repeat(fill.saturating_sub(text.width() + 2))), dim));
+    rule.extend(right.into_iter().map(|(t, s)| Span::styled(t, s)));
+    frame.render_widget(Paragraph::new(Line::from(rule)), Rect { y: rule_y, height: 1, ..rect });
+
+    // The configuration's own name, then its tabs.
+    let mut parts: Vec<(String, Style)> = Vec::new();
+    let columns = |parts: &[(String, Style)]| parts.iter().map(|(t, _)| t.width()).sum::<usize>();
+    let mut focus_span = None;
+    if starts.len() > 1 {
+        let divider = nav.iter().position(|r| r.config == shown && r.kind == RowKind::Config);
+        let mut style = Style::new().add_modifier(Modifier::BOLD);
+        if divider.is_some() && divider == selected {
+            style = style.add_modifier(Modifier::REVERSED);
+            focus_span = Some((0, name(shown).width()));
+        }
+        parts.push((name(shown).into(), style));
+        parts.push((":".into(), dim));
+    }
+    let mut numbered = 0;
+    let mut in_folder = false;
+    for (r, &row) in rows.iter().enumerate() {
+        if nav[r].config != shown || nav[r].kind == RowKind::Config {
+            continue;
+        }
+        numbered += 1;
+        let number = if numbered <= 8 { format!("{numbered} ") } else { String::new() };
+        let child = matches!(row, Row::Session { child: Some(_), .. });
+        if in_folder && !child {
+            parts.push((" ]".into(), dim));
+            in_folder = false;
+        }
+        // Two spaces between tabs, one after an opening bracket or the name.
+        let opened = parts.last().is_some_and(|(t, _)| t == " [" || t == ":");
+        if !parts.is_empty() {
+            parts.push((if opened { " " } else { "  " }.into(), Style::new()));
+        }
+        let mut style = Style::new();
+        if app.clipboard.is_some() && app.clipboard == app.row_key(row).map(Clipboard::Cut) {
+            style = style.add_modifier(Modifier::DIM);
+        }
+        if selected == Some(r) {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        let start = columns(&parts);
+        match row {
+            Row::Folder(i) => {
+                let Item::Folder(f) = &app.items[i] else { continue };
+                if f.collapsed && f.sessions.iter().any(|s| s.id == app.active) {
+                    style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                }
+                let symbol = match (app.icons, f.collapsed) {
+                    (true, true) => FOLDER_ICON,
+                    (true, false) => FOLDER_OPEN_ICON,
+                    (false, true) => "▸ ",
+                    (false, false) => "▾ ",
+                };
+                parts.push((format!("{number}{symbol}"), style));
+                parts.push((f.name.clone(), style.fg(Color::Cyan)));
+                if r == focus {
+                    focus_span = Some((start, columns(&parts)));
+                }
+                if !f.collapsed && !f.sessions.is_empty() {
+                    parts.push((" [".into(), dim));
+                    in_folder = true;
+                }
+            }
+            Row::Session { .. } => {
+                let Some(s) = app.row_session(row) else { continue };
+                if s.id == app.active {
+                    style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                }
+                let icon = if app.icons { TERMINAL_ICON } else { "" };
+                let (glyph, color) = status_glyph(&s.status);
+                parts.push((format!("{number}{icon}{} ", s.tab.name), style));
+                parts.push((glyph.to_string(), style.fg(color)));
+                if r == focus {
+                    focus_span = Some((start, columns(&parts)));
+                }
+            }
+            Row::Config(_) => {}
+        }
+    }
+    if in_folder {
+        parts.push((" ]".into(), dim));
+    }
+
+    // The badge, then the tabs, scrolled sideways to keep the focused one
+    // in view.
+    let mut spans = Vec::new();
+    if merged {
+        spans.push(mode_badge(app));
+    }
+    let left_cols = spans.iter().map(Span::width).sum::<usize>();
+    let room = usize::from(inner.width).saturating_sub(left_cols + 1);
+    let offset = focus_span.map_or(0, |(start, end)| end.saturating_sub(room).min(start));
+    spans.push(Span::raw(" "));
+    spans.extend(skip_columns(parts, offset));
+    frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+    let x = focus_span.map_or(0, |(start, _)| left_cols + 1 + start - offset);
+    anchor(inner.x + x.min(usize::from(inner.width.saturating_sub(1))) as u16)
 }
 
 const LABEL_WIDTH: usize = 15;
 
-/// Details of the selected row (or the edit form) in a box to the right of
-/// the sidebar, level with the row. Returns where the cursor goes while a
-/// field is being typed.
-fn info_panel(
-    frame: &mut Frame,
-    app: &App,
-    rows: &[Row],
-    sidebar: Rect,
-    scroll: usize,
-    bottom: u16,
-) -> Option<(u16, u16)> {
+/// Where the info panel hangs from: the point on the tab list's border next
+/// to the selected row, and the side the panel goes.
+#[derive(Clone, Copy)]
+enum Anchor {
+    /// Right of a left sidebar: the panel's left edge at `x`, top at `y`.
+    Right { x: u16, y: u16 },
+    /// Left of a right sidebar: the panel's right edge at `x`, top at `y`.
+    Left { x: u16, y: u16 },
+    /// Above a bottom bar: the panel's bottom edge at `y`, left edge at `x`.
+    Above { x: u16, y: u16 },
+    /// Below a top bar: the panel's top edge at `y`, left edge at `x`.
+    Below { x: u16, y: u16 },
+}
+
+/// Details of the selected row (or the edit form) in a box hanging off the
+/// tab list next to the row. Returns where the cursor goes while a field is
+/// being typed.
+fn info_panel(frame: &mut Frame, app: &App, rows: &[Row], anchor: Anchor, bounds: Rect) -> Option<(u16, u16)> {
     let selected = app.selected_row();
     let (target, edit) = match &app.mode {
         Mode::Edit { target, field, input, error, .. } => (*target, Some((*field, input.as_deref(), error.as_deref()))),
@@ -293,7 +578,7 @@ fn info_panel(
             lines.push(Line::from(vec![label("Terminals"), Span::raw(count.to_string())]));
             if i > 0 {
                 lines.push(Line::styled(
-                    "Key, sidebar and icons only apply when it overrides.",
+                    "Key, layout, tab list and icons only apply when it overrides.",
                     Style::new().fg(Color::DarkGray),
                 ));
             }
@@ -303,19 +588,34 @@ fn info_panel(
         lines.push(Line::styled("Enter: change  j/k: field  Esc: back", Style::new().fg(Color::DarkGray)));
     }
 
-    // Overlap the sidebar's right border so the panel hangs off it.
-    let x = sidebar.x + sidebar.width - 1;
-    let right = frame.area().x + frame.area().width;
+    // The panel overlaps the tab list's border so it hangs off it.
+    let (right, bottom) = (bounds.x + bounds.width, bounds.y + bounds.height);
     let widest = lines.iter().map(Line::width).max().unwrap_or(0) + 2;
-    let width = (widest.clamp(30, 64) as u16).min(right.saturating_sub(x));
-    let height = (lines.len() as u16 + 2).min(bottom.saturating_sub(sidebar.y));
-    if width < 20 || height < 3 {
+    let wanted = (widest.clamp(30, 64) as u16, lines.len() as u16 + 2);
+    let rect = match anchor {
+        Anchor::Right { x, y } | Anchor::Left { x, y } => {
+            let room = match anchor {
+                Anchor::Right { .. } => right.saturating_sub(x),
+                _ => (x + 1).saturating_sub(bounds.x),
+            };
+            let (width, height) = (wanted.0.min(room), wanted.1.min(bounds.height));
+            let x = if let Anchor::Right { .. } = anchor { x } else { x + 1 - width };
+            Rect { x, y: y.min(bottom.saturating_sub(height)).max(bounds.y), width, height }
+        }
+        Anchor::Above { x, y } | Anchor::Below { x, y } => {
+            let room = match anchor {
+                Anchor::Above { .. } => (y + 1).saturating_sub(bounds.y),
+                _ => bottom.saturating_sub(y),
+            };
+            let (width, height) = (wanted.0.min(bounds.width), wanted.1.min(room));
+            let y = if let Anchor::Above { .. } = anchor { y + 1 - height } else { y };
+            Rect { x: x.min(right.saturating_sub(width)).max(bounds.x), y, width, height }
+        }
+    };
+    if rect.width < 20 || rect.height < 3 {
         return None;
     }
-    // Level with the selected row: title, gap line, then the rows.
-    let row_y = sidebar.y + (2 + selected).saturating_sub(scroll) as u16;
-    let y = row_y.min(bottom.saturating_sub(height)).max(sidebar.y);
-    let rect = Rect { x, y, width, height };
+    let width = rect.width;
     let title = match target {
         Row::Config(_) => format!(" Config {} ", app.row_name(target)),
         Row::Folder(_) => format!(" Folder {} ", app.row_name(target)),
@@ -465,11 +765,18 @@ fn status_line(app: &App) -> Line<'_> {
             badge(" NAVIGATE ", Color::Yellow),
             match &app.message {
                 Some(message) => Span::raw(format!(" {message}")),
-                None => Span::raw(
-                    " j/k: move  h/l: config  Enter/1-9: open/fold  n/f/N: new shell/folder/config  c: edit  \
-                     o: config settings  x: close  r: restart  d/y/p/P: cut/copy/paste  z: lazy  s: save  \
-                     b: sidebar  q: quit  Esc: back",
-                ),
+                None => {
+                    let moves = if app.layout().is_bar() {
+                        "h/l: move  j/k or 0/9: config  Enter/1-8: open/fold"
+                    } else {
+                        "j/k: move  h/l: config  Enter/1-9: open/fold"
+                    };
+                    Span::raw(format!(
+                        " {moves}  n/f/N: new shell/folder/config  c: edit  \
+                         o: config settings  x: close  r: restart  d/y/p/P: cut/copy/paste  z: lazy  s: save  \
+                         b: tab list  L: layout  q: quit  Esc: back"
+                    ))
+                }
             },
         ]),
     }
@@ -521,29 +828,51 @@ mod tests {
 
     #[test]
     fn layout_with_sidebar() {
-        let l = layout(Rect::new(0, 0, 100, 30), true);
-        assert_eq!(l.sidebar, Some(Rect::new(0, 0, SIDEBAR_WIDTH, 29)));
+        let l = layout(Rect::new(0, 0, 100, 30), true, config::Layout::Left);
+        assert_eq!(l.tabs, Some(Rect::new(0, 0, SIDEBAR_WIDTH, 29)));
         assert_eq!(l.content, Rect::new(SIDEBAR_WIDTH, 0, 100 - SIDEBAR_WIDTH, 29));
         assert_eq!(l.status, Rect::new(0, 29, 100, 1));
         assert_eq!(pty_size(l.content), (29, 78));
     }
 
     #[test]
+    fn right_sidebar_and_bars() {
+        let area = Rect::new(0, 0, 100, 30);
+        let l = layout(area, true, config::Layout::Right);
+        assert_eq!(l.tabs, Some(Rect::new(100 - SIDEBAR_WIDTH, 0, SIDEBAR_WIDTH, 29)));
+        assert_eq!(l.content, Rect::new(0, 0, 100 - SIDEBAR_WIDTH, 29));
+        // A docked bar is the rule plus the tab line, which is also the
+        // status line.
+        let l = layout(area, true, config::Layout::Bottom);
+        assert_eq!(l.tabs, Some(Rect::new(0, 28, 100, 2)));
+        assert_eq!(l.content, Rect::new(0, 0, 100, 28));
+        assert_eq!(l.status, Rect::new(0, 29, 100, 1));
+        let l = layout(area, true, config::Layout::Top);
+        assert_eq!(l.tabs, Some(Rect::new(0, 0, 100, 3)));
+        assert_eq!(l.status, Rect::new(0, 0, 100, 1));
+        assert_eq!(l.content, Rect::new(0, 3, 100, 27));
+        // Hidden, it only shows over the content, by the usual status line.
+        let l = layout(area, false, config::Layout::Bottom);
+        assert_eq!((l.tabs, l.content, l.overlay), (None, Rect::new(0, 0, 100, 29), Rect::new(0, 27, 100, 2)));
+        assert_eq!(l.status, Rect::new(0, 29, 100, 1));
+    }
+
+    #[test]
     fn hidden_sidebar_gives_full_width() {
-        let l = layout(Rect::new(0, 0, 100, 30), false);
-        assert_eq!(l.sidebar, None);
+        let l = layout(Rect::new(0, 0, 100, 30), false, config::Layout::Left);
+        assert_eq!(l.tabs, None);
         assert_eq!(l.content, Rect::new(0, 0, 100, 29));
     }
 
     #[test]
     fn small_terminals() {
-        let l = layout(Rect::new(0, 0, SIDEBAR_WIDTH + MIN_CONTENT_WIDTH - 1, 10), true);
-        assert_eq!(l.sidebar, None);
+        let l = layout(Rect::new(0, 0, SIDEBAR_WIDTH + MIN_CONTENT_WIDTH - 1, 10), true, config::Layout::Left);
+        assert_eq!(l.tabs, None);
         assert_eq!(l.content.width, SIDEBAR_WIDTH + MIN_CONTENT_WIDTH - 1);
-        let l = layout(Rect::new(0, 0, 5, 1), true);
+        let l = layout(Rect::new(0, 0, 5, 1), true, config::Layout::Bottom);
         assert_eq!(l.status.height, 0);
         assert_eq!(l.content, Rect::new(0, 0, 5, 1));
-        assert_eq!(pty_size(layout(Rect::new(0, 0, 0, 0), true).content), (1, 1));
+        assert_eq!(pty_size(layout(Rect::new(0, 0, 0, 0), true, config::Layout::Top).content), (1, 1));
     }
 
     #[test]

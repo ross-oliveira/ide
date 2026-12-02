@@ -19,7 +19,8 @@ an `ide.json` in the project, with Neovim-inspired navigation.
 
 A small, keyboard-only terminal multiplexer and project launcher. Run `ide` in
 a project directory and it opens the terminal sessions listed in `ide.json`
-(editor, git UI, dev server, shell, …) side by side with a sidebar. Every
+(editor, git UI, dev server, shell, …) as tabs in a bar along the bottom (or
+a sidebar, see [Layouts](#layouts)). Every
 session is a real interactive terminal and keeps running while hidden.
 
 It is a plain TUI: it works in any terminal, over SSH and on headless Linux
@@ -106,7 +107,7 @@ See [`examples/ide.json`](examples/ide.json):
 | `tabs` | one shell | Ordered list of tabs and folders. A tab has a non-empty `name`, an optional `command` (omitted: an interactive shell), an optional `cwd`, relative to the project directory, and `lazy` (default `false`): a lazy tab's command only starts when the tab is first opened. |
 | folder | | An entry with `tabs` is a folder: a non-empty `name`, its own `tabs` (folders do not nest) and `collapsed` (default `false`). Folders take no `command`, `cwd` or `lazy`. |
 | `navigationKey` | `ctrl+space` | Key that toggles Navigation mode: `ctrl+`/`alt+`/`shift+` plus a character, `space` or `f1`–`f12`. A bare printable key is rejected. |
-| `layout` | `left` | Where the tabs are listed: `left` or `right` (a sidebar), `top` or `bottom` (a one-line bar showing one config at a time). See [Layouts](#layouts). |
+| `layout` | `bottom` | Where the tabs are listed: `bottom` or `top` (a one-line bar showing one config at a time), `left` or `right` (a sidebar). See [Layouts](#layouts). |
 | `sidebarVisible` | `true` | Whether the tab list (sidebar or bar) is shown at startup. |
 | `icons` | `auto` | Nerd Font folder and terminal icons in the sidebar: `on`, `off`, or `auto`, which shows them in terminals that bundle the Nerd Font symbols (kitty, WezTerm, Ghostty). Use `on` if your terminal font is a Nerd Font. |
 | `override` | `false` | Open this config on its own, ignoring the others (see below). |
@@ -174,7 +175,7 @@ by `ide` and never reach a session:
 | `z` | Toggle lazy start for the selected session |
 | `s` | Save the selected config (see below) |
 | `b` | Toggle the tab list |
-| `L` | Next layout: left, right, top, bottom (keep it by saving the main config) |
+| `L` | Next layout: bottom, top, left, right (keep it by saving the main config) |
 | `q` | Quit (asks first if sessions are running) |
 | `Esc` / navigation key | Back to Terminal mode |
 
@@ -231,8 +232,8 @@ start. The status line shows the mode, shortcuts and why a session stopped.
 ### Layouts
 
 `layout` (or `L` while navigating, or the Layout field of the main config)
-puts the tab list in a sidebar on the `left` (the default) or `right`, or in
-a bar along the `top` or `bottom`:
+puts the tab list in a bar along the `bottom` (the default) or `top`, or in a
+sidebar on the `left` or `right`:
 
 ```
  ⋮ (the active session)

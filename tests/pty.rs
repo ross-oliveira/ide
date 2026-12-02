@@ -159,7 +159,7 @@ fn app(tabs: &str) -> (App, Receiver<Event>) {
 
 fn app_in(tabs: &str, root: PathBuf) -> (App, Receiver<Event>) {
     let (tx, rx) = channel();
-    let config = Config::parse(&format!(r#"{{"icons":"off","tabs":[{tabs}]}}"#), &root).unwrap();
+    let config = Config::parse(&format!(r#"{{"icons":"off","layout":"left","tabs":[{tabs}]}}"#), &root).unwrap();
     (App::new(vec![Source { file: "ide.json".into(), config }], root, (80, 24), tx), rx)
 }
 
@@ -652,7 +652,15 @@ fn app_with(sources: &[(&str, &str)], root: PathBuf) -> (App, Receiver<Event>) {
     let (tx, rx) = channel();
     let sources = sources
         .iter()
-        .map(|(file, text)| Source { file: file.to_string(), config: Config::parse(text, &root).unwrap() })
+        .map(|(file, text)| {
+            // These tests are about the sidebar unless they pick a layout.
+            let text = if text.contains("\"layout\"") {
+                text.to_string()
+            } else {
+                text.replacen('{', r#"{"layout":"left","#, 1)
+            };
+            Source { file: file.to_string(), config: Config::parse(&text, &root).unwrap() }
+        })
         .collect();
     (App::new(sources, root, (100, 30), tx), rx)
 }
@@ -799,9 +807,11 @@ fn bar_layout_shows_one_config() {
     assert_eq!(selected(&app), 0);
     app.handle(ch('k'));
     assert_eq!(selected(&app), 0, "nothing before main");
-    // The info panel sits above the bar; a question takes the tab line.
+    // The info panel sits above the bar's empty line; a question takes the
+    // tab line.
     let lines = screen(&app);
-    assert!(lines[11].contains('╰') && lines[12].starts_with("─ h/l: move"), "{lines:#?}");
+    assert!(lines[10].contains('╰') && lines[11].trim().is_empty(), "{lines:#?}");
+    assert!(lines[12].starts_with("─ h/l: move"), "{lines:#?}");
     assert!(lines.join("\n").contains("Command        cat"), "{lines:#?}");
     app.handle(ch('q'));
     assert!(screen(&app)[13].starts_with(" CONFIRM "), "quit asks on the tab line");
@@ -811,8 +821,11 @@ fn bar_layout_shows_one_config() {
     assert_eq!(app.mode, Mode::Terminal);
     assert_eq!(app.active_session().tab.name, "Loc");
 
-    // L cycles the layout: bottom -> left, where j moves down the sidebar.
+    // L cycles the layout: bottom -> top -> left, where j moves down the
+    // sidebar.
     app.handle(toggle());
+    app.handle(ch('L'));
+    assert_eq!(app.layout(), ide::config::Layout::Top);
     app.handle(ch('L'));
     assert_eq!(app.layout(), ide::config::Layout::Left);
     let before = selected(&app);

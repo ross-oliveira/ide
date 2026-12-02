@@ -25,7 +25,7 @@ impl Default for Config {
             navigation_key: KeyBinding::parse(DEFAULT_KEY).expect("valid default key"),
             sidebar_visible: true,
             icons: Icons::Auto,
-            layout: Layout::Left,
+            layout: Layout::Bottom,
             overrides: false,
             entries: Vec::new(),
         }
@@ -98,15 +98,16 @@ impl Icons {
 /// along the top or bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Layout {
-    #[default]
     Left,
     Right,
     Top,
+    #[default]
     Bottom,
 }
 
 impl Layout {
-    pub const ALL: [Layout; 4] = [Layout::Left, Layout::Right, Layout::Top, Layout::Bottom];
+    /// In the order `L` cycles through them, the default first.
+    pub const ALL: [Layout; 4] = [Layout::Bottom, Layout::Top, Layout::Left, Layout::Right];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -222,7 +223,7 @@ impl Config {
             Some(other) => return Err(format!("invalid icons {other:?} (expected \"auto\", \"on\" or \"off\")")),
         };
         let layout = match raw.layout.as_deref() {
-            None => Layout::Left,
+            None => Layout::Bottom,
             Some(text) => Layout::ALL.into_iter().find(|l| l.name() == text).ok_or_else(|| {
                 format!("invalid layout {text:?} (expected \"left\", \"right\", \"top\" or \"bottom\")")
             })?,
@@ -292,7 +293,7 @@ impl Config {
                 Icons::On => Some("on".into()),
                 Icons::Off => Some("off".into()),
             },
-            layout: (self.layout != Layout::Left).then(|| self.layout.name().into()),
+            layout: (self.layout != Layout::Bottom).then(|| self.layout.name().into()),
             tabs: self
                 .entries
                 .iter()
@@ -548,14 +549,14 @@ mod tests {
 
     #[test]
     fn layouts() {
-        assert_eq!(parse("{}").unwrap().layout, Layout::Left);
+        assert_eq!(parse("{}").unwrap().layout, Layout::Bottom);
         for layout in Layout::ALL {
             let c = parse(&format!(r#"{{"layout":"{}"}}"#, layout.name())).unwrap();
             assert_eq!(c.layout, layout);
             // The default is left out when saving.
-            assert_eq!(c.to_json(Path::new("/")).contains("layout"), layout != Layout::Left);
+            assert_eq!(c.to_json(Path::new("/")).contains("layout"), layout != Layout::Bottom);
         }
-        assert_eq!(Layout::Bottom.next(), Layout::Left);
+        assert_eq!(Layout::Right.next(), Layout::Bottom);
     }
 
     #[test]

@@ -34,8 +34,8 @@ pub struct Layout {
 pub fn layout(area: Rect, visible: bool, position: config::Layout) -> Layout {
     if position.is_bar() && visible && area.height >= 2 + MIN_CONTENT_HEIGHT {
         let top = position == config::Layout::Top;
-        // A top bar keeps an empty line between its rule and the content.
-        let height = if top { 3 } else { 2 };
+        // An empty line keeps the bar's rule apart from the content.
+        let height = 3;
         let tabs = Rect { y: if top { area.y } else { area.y + area.height - height }, height, ..area };
         let status = Rect { y: if top { area.y } else { area.y + area.height - 1 }, height: 1, ..area };
         let content = Rect { y: if top { area.y + height } else { area.y }, height: area.height - height, ..area };
@@ -348,13 +348,15 @@ fn mode_badge(app: &App) -> Span<'static> {
 /// with the mode badge. Returns where the info panel hangs from.
 fn bar(frame: &mut Frame, app: &App, rows: &[Row], rect: Rect, merged: bool) -> Anchor {
     let top = app.layout() == config::Layout::Top;
-    let (line_y, rule_y) = if top { (rect.y, rect.y + 1) } else { (rect.y + 1, rect.y) };
+    // A docked bottom bar starts with its empty line.
+    let bottom_y = rect.y + rect.height.saturating_sub(1);
+    let (line_y, rule_y) = if top { (rect.y, rect.y + 1) } else { (bottom_y, bottom_y.saturating_sub(1)) };
     // The panel goes beside the rule, leaving its hints and messages visible.
     let anchor = |x| {
         if top {
             Anchor::Below { x, y: rect.y + rect.height }
         } else {
-            Anchor::Above { x, y: rule_y.saturating_sub(1) }
+            Anchor::Above { x, y: rect.y.saturating_sub(1) }
         }
     };
     if rect.height < 2 {
@@ -844,8 +846,8 @@ mod tests {
         // A docked bar is the rule plus the tab line, which is also the
         // status line.
         let l = layout(area, true, config::Layout::Bottom);
-        assert_eq!(l.tabs, Some(Rect::new(0, 28, 100, 2)));
-        assert_eq!(l.content, Rect::new(0, 0, 100, 28));
+        assert_eq!(l.tabs, Some(Rect::new(0, 27, 100, 3)));
+        assert_eq!(l.content, Rect::new(0, 0, 100, 27));
         assert_eq!(l.status, Rect::new(0, 29, 100, 1));
         let l = layout(area, true, config::Layout::Top);
         assert_eq!(l.tabs, Some(Rect::new(0, 0, 100, 3)));

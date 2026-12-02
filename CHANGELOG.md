@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0 - 2026-12-02
+
+### Changed
+
+- The bottom bar is now the default layout; set `"layout": "left"` for the sidebar. `L` cycles bottom, top, left, right.
+- An empty line separates the bottom bar from the terminal, as with the top bar.
+- README: a new screenshot with a transparent background.
+
 ## 0.3.0 - 2026-12-02
 
 ### Added

@@ -96,7 +96,7 @@ pub enum Action {
     /// Open the settings of the configuration the row belongs to.
     EditConfig(usize),
     ToggleSidebar,
-    /// Move the tab list to the next layout: left, right, top, bottom.
+    /// Move the tab list to the next layout: bottom, top, left, right.
     CycleLayout,
     Quit,
 }
@@ -528,7 +528,7 @@ impl App {
     pub fn new(sources: Vec<Source>, root: PathBuf, host: (u16, u16), events: SyncSender<Event>) -> App {
         let project = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into());
         let sidebar_visible = sources.first().is_none_or(|s| s.config.sidebar_visible);
-        let layout = sources.first().map_or(Layout::Left, |s| s.config.layout);
+        let layout = sources.first().map_or(Layout::Bottom, |s| s.config.layout);
         let area = Rect::new(0, 0, host.0, host.1);
         let mut app = App {
             items: Vec::new(),

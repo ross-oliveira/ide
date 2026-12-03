@@ -1,7 +1,7 @@
 //! Integration tests that spawn real processes on pseudoterminals.
 
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyModifiers};
-use ide::app::{App, Event, Item, Mode};
+use ide::app::{App, Confirm, Event, Item, Mode};
 use ide::config::{Config, Source, Tab};
 use ide::session::{self, Session, Status};
 use std::path::PathBuf;
@@ -367,8 +367,10 @@ fn layout_is_saved_to_the_project_directory() {
         r#"{"name":"Editor","command":"cat"},{"name":"Web","collapsed":true,"tabs":[{"name":"Dev","command":"cat","cwd":"sub"}]}"#,
         dir.clone(),
     );
+    // c a: the config window's Save as.
     app.handle(toggle());
-    app.handle(ch('s'));
+    app.handle(ch('c'));
+    app.handle(ch('a'));
     for _ in 0.."ide.json".len() {
         app.handle(key(KeyCode::Backspace, KeyModifiers::NONE));
     }
@@ -381,19 +383,40 @@ fn layout_is_saved_to_the_project_directory() {
     assert!(saved.contains(r#""cwd": "sub""#), "{saved}");
     assert!(app.message.as_deref().is_some_and(|m| m.contains("layout.json")));
 
-    // Saving again over the file asks first; n keeps the old contents.
+    // Saving the same again changes nothing and asks nothing.
+    let save_as = |app: &mut App, file: &str| {
+        for e in [ch('c'), ch('a')] {
+            app.handle(e);
+        }
+        for _ in 0.."ide.json".len() {
+            app.handle(key(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        type_text(app, file);
+        app.handle(enter());
+    };
+    save_as(&mut app, "layout.json");
+    assert!(app.message.as_deref().is_some_and(|m| m.contains("up to date")), "{:?}", app.message);
+    // Saving over a different file asks first, showing what changes; n
+    // keeps the old contents.
     std::fs::write(dir.join("layout.json"), "old").unwrap();
-    app.handle(ch('s'));
-    for _ in 0.."ide.json".len() {
-        app.handle(key(KeyCode::Backspace, KeyModifiers::NONE));
-    }
-    type_text(&mut app, "layout.json");
-    app.handle(enter());
-    assert!(matches!(&app.mode, Mode::Navigation { confirm: Some(_), .. }), "{:?}", app.mode);
+    save_as(&mut app, "layout.json");
+    let Mode::Navigation { confirm: Some(Confirm::Overwrite { diff, .. }), .. } = &app.mode else {
+        panic!("{:?}", app.mode)
+    };
+    assert_eq!(diff[0], "- old");
+    assert!(diff.contains(&r#"+   "tabs": ["#.to_string()), "{diff:?}");
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| ide::ui::draw(frame, &app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let screen: Vec<String> = (0..24).map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect()).collect();
+    let text = screen.join("\n");
+    assert!(text.contains("./layout.json exists") && text.contains("- old"), "{text}");
     app.handle(ch('n'));
     assert_eq!(std::fs::read_to_string(dir.join("layout.json")).unwrap(), "old");
     // Paths are refused: files only go to the project directory.
-    app.handle(ch('s'));
+    for e in [ch('c'), ch('a')] {
+        app.handle(e);
+    }
     type_text(&mut app, "/../x");
     app.handle(enter());
     assert!(matches!(&app.mode, Mode::Prompt { error: Some(_), .. }), "{:?}", app.mode);
@@ -537,14 +560,15 @@ fn lazy_sessions_start_when_opened() {
         app.handle(e);
     }
     assert_eq!(status(&app), [Status::Running, Status::Running, Status::Pending]);
-    // z on a pending session turns lazy off, which starts it; z again only
-    // marks it lazy (for saving) and leaves it running.
-    for e in [toggle(), ch('j'), ch('z')] {
+    // Turning lazy off in a pending session's window (e, then the Lazy
+    // field) starts it; turning it on again only marks it lazy (for saving)
+    // and leaves it running.
+    for e in [toggle(), ch('j'), ch('e'), ch('j'), ch('j'), ch('j'), enter()] {
         app.handle(e);
     }
     assert!(app.message.as_deref().is_some_and(|m| m.contains("no longer lazy")));
     assert_eq!(status(&app)[2], Status::Running);
-    app.handle(ch('z'));
+    app.handle(enter());
     assert!(sessions(&app)[2].tab.lazy);
     assert_eq!(status(&app)[2], Status::Running);
     app.shutdown();
@@ -566,9 +590,9 @@ fn field(app: &App) -> usize {
 #[test]
 fn edit_form_changes_names_commands_and_settings() {
     let (mut app, _rx) = app(r#"{"name":"a","command":"cat"},{"name":"F","tabs":[{"name":"b","command":"cat"}]}"#);
-    // c opens the form on the Name field; Enter starts typing with the
+    // e opens the window on the Name field; Enter starts typing with the
     // current value, Enter again applies it.
-    for e in [toggle(), ch('c')] {
+    for e in [toggle(), ch('e')] {
         app.handle(e);
     }
     assert_eq!(field(&app), 0);
@@ -605,7 +629,7 @@ fn edit_form_changes_names_commands_and_settings() {
     assert_eq!(app.mode, Mode::Navigation { selected: 0, confirm: None });
 
     // Folder: an empty name is refused and typing goes on; Esc cancels.
-    for e in [ch('j'), ch('c'), enter()] {
+    for e in [ch('j'), ch('e'), enter()] {
         app.handle(e);
     }
     app.handle(backspace());
@@ -613,14 +637,26 @@ fn edit_form_changes_names_commands_and_settings() {
     assert!(matches!(&app.mode, Mode::Edit { error: Some(_), input: Some(_), .. }), "{:?}", app.mode);
     type_text(&mut app, " Backend ");
     app.handle(enter());
-    // A folder's only field is its name; j stays on it.
-    for e in [ch('j'), esc()] {
+    // A folder's only field is its name; below it are its buttons.
+    for e in [ch('j'), ch('j'), ch('j')] {
         app.handle(e);
     }
+    assert_eq!(field(&app), 2, "j stops at the last button");
+    app.handle(esc());
     assert_eq!(tree(&app), ["Editor", "Backend[b]"]);
+    // A running session's Close and Restart buttons ask first, like x and r.
+    for e in [ch('k'), ch('e'), ch('x')] {
+        app.handle(e);
+    }
+    assert_eq!(app.mode, Mode::Navigation { selected: 0, confirm: Some(Confirm::Close) });
+    for e in [ch('n'), ch('e'), ch('j'), ch('j'), ch('j'), ch('j'), enter()] {
+        app.handle(e);
+    }
+    assert_eq!(app.mode, Mode::Navigation { selected: 0, confirm: Some(Confirm::Restart) });
+    app.handle(esc());
 
-    // o edits the main config: override, navigation key, sidebar, icons.
-    app.handle(ch('o'));
+    // c edits the main config: override, navigation key, sidebar, icons.
+    app.handle(ch('c'));
     for e in [ch('j'), enter()] {
         app.handle(e);
     }
@@ -690,19 +726,18 @@ fn several_configs_share_the_sidebar_and_save_separately() {
     assert_eq!(tree(&app), ["--ide.local.json", "main", "mine", "Shell"]);
     // s saves only the selected config, to its own file.
     app.handle(ch('s'));
-    assert!(matches!(&app.mode, Mode::Prompt { text, .. } if text == "ide.local.json"), "{:?}", app.mode);
-    app.handle(enter());
     let local = Config::parse(&std::fs::read_to_string(dir.join("ide.local.json")).unwrap(), &dir).unwrap();
     assert_eq!(local.entries.len(), 3);
     assert_eq!(local.navigation_key.to_string(), "F5", "its own settings are kept");
     assert!(!dir.join("ide.json").exists());
 
-    // N adds a config at the end; a duplicate name is refused.
+    // c N adds a config at the end; a duplicate name is refused.
+    app.handle(ch('c'));
     app.handle(ch('N'));
     type_text(&mut app, "tools");
     app.handle(enter());
     assert_eq!(tree(&app).last().unwrap(), "--ide.tools.json");
-    for e in [ch('N'), ch('t'), ch('o'), ch('o'), ch('l'), ch('s'), enter()] {
+    for e in [ch('c'), ch('N'), ch('t'), ch('o'), ch('o'), ch('l'), ch('s'), enter()] {
         app.handle(e);
     }
     assert!(app.message.as_deref().is_some_and(|m| m.contains("already open")));
@@ -730,11 +765,11 @@ fn info_panel_and_dividers_are_drawn() {
         ],
         std::env::temp_dir(),
     );
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 14)).unwrap();
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 18)).unwrap();
     let mut screen = |app: &App| {
         terminal.draw(|frame| ide::ui::draw(frame, app)).unwrap();
         let buffer = terminal.backend().buffer().clone();
-        (0..14).map(|y| (0..90).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>()
+        (0..18).map(|y| (0..90).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>()
     };
     app.handle(toggle());
     let lines = screen(&app);
@@ -746,12 +781,27 @@ fn info_panel_and_dividers_are_drawn() {
     let panel = lines.join("\n");
     assert!(lines[2][lines[2].find('╭').expect("panel border")..].contains("Editor"), "{panel}");
     assert!(panel.contains("Command        cat") && panel.contains("Directory      src"), "{panel}");
+    // The keys for the selected row are listed in its panel.
+    assert!(panel.contains("e: edit  r: restart  x: close"), "{panel}");
+    assert!(panel.contains("d/y: cut/copy  p/P: paste below/above"), "{panel}");
     for e in [ch('j'), ch('j'), ch('j')] {
         app.handle(e);
     }
     let panel = screen(&app).join("\n");
     assert!(panel.contains("Lazy           yes") && panel.contains("not started (lazy)"), "{panel}");
     assert!(panel.contains("ide.local.json"), "{panel}");
+    // A window lists its buttons with their keys below the settings.
+    app.handle(ch('c'));
+    let panel = screen(&app).join("\n");
+    for button in ["[s] Save", "[a] Save as…", "[N] New config", "[x] Close"] {
+        assert!(panel.contains(button), "{button}: {panel}");
+    }
+    // The folder's Close button: its only session has not started, so it
+    // closes without asking.
+    for e in [esc(), ch('k'), ch('e'), ch('x')] {
+        app.handle(e);
+    }
+    assert_eq!(tree(&app), ["Editor", "--ide.local.json"]);
     app.shutdown();
 }
 
@@ -778,7 +828,7 @@ fn bar_layout_shows_one_config() {
     // The rule names the next config at its end; below it the mode badge
     // and the shown config's tabs, numbered from 1, replace the status line.
     let lines = screen(&app);
-    assert!(lines[12].starts_with("─ ide · ") && lines[12].ends_with(" local › 9 ─"), "{lines:#?}");
+    assert!(lines[12].starts_with("─ ide · ") && lines[12].ends_with(" local › ─"), "{lines:#?}");
     assert!(lines[13].starts_with(" TERMINAL  main: 1 Editor ●  2 ▾ F [ 3 Dev ◌ ]"), "{:?}", lines[13]);
 
     // A bar runs sideways: h/l move within the shown config and stop at its
@@ -797,13 +847,13 @@ fn bar_layout_shows_one_config() {
     app.handle(ch('j'));
     assert_eq!(app.row_name(app.rows()[selected(&app)]), "local");
     let lines = screen(&app);
-    assert!(lines[12].starts_with("─ 0 ‹ main ─ h/l: move") && lines[12].ends_with(" zz › 9 ─"), "{:?}", lines[12]);
+    assert!(lines[12].starts_with("─ ‹ main ─ h/l: move") && lines[12].ends_with(" zz › ─"), "{:?}", lines[12]);
     assert!(lines[13].starts_with(" NAVIGATE  local: 1 Loc ◌"), "{:?}", lines[13]);
-    // 9 and 0 go to the next and previous config; digits count within it.
-    app.handle(ch('9'));
+    // j and k go to the next and previous config; digits count within it.
+    app.handle(ch('j'));
     assert_eq!(app.row_name(app.rows()[selected(&app)]), "zz");
-    app.handle(ch('0'));
-    app.handle(ch('0'));
+    app.handle(ch('k'));
+    app.handle(ch('k'));
     assert_eq!(selected(&app), 0);
     app.handle(ch('k'));
     assert_eq!(selected(&app), 0, "nothing before main");
@@ -816,18 +866,20 @@ fn bar_layout_shows_one_config() {
     app.handle(ch('q'));
     assert!(screen(&app)[13].starts_with(" CONFIRM "), "quit asks on the tab line");
     app.handle(ch('n'));
-    app.handle(ch('9'));
+    app.handle(ch('j'));
     app.handle(ch('1'));
     assert_eq!(app.mode, Mode::Terminal);
     assert_eq!(app.active_session().tab.name, "Loc");
 
-    // L cycles the layout: bottom -> top -> left, where j moves down the
-    // sidebar.
-    app.handle(toggle());
-    app.handle(ch('L'));
+    // The main config's (k: back to main) Layout field cycles bottom -> top -> left, where j
+    // moves down the sidebar.
+    for e in [toggle(), ch('k'), ch('c'), ch('j'), ch('j'), enter()] {
+        app.handle(e);
+    }
     assert_eq!(app.layout(), ide::config::Layout::Top);
-    app.handle(ch('L'));
+    app.handle(enter());
     assert_eq!(app.layout(), ide::config::Layout::Left);
+    app.handle(esc());
     let before = selected(&app);
     app.handle(ch('j'));
     assert_eq!(selected(&app), before + 1);

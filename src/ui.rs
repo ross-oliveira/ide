@@ -110,6 +110,12 @@ pub fn draw(frame: &mut Frame, app: &App) {
         frame.render_widget(Paragraph::new(status_line(app)), l.status);
     }
 
+    if let Mode::Navigation { confirm: Some(Confirm::Overwrite { file, diff }), .. } = &app.mode {
+        // Over everything but the status line, which asks the question.
+        let above = Rect { height: l.status.y.saturating_sub(area.y), ..area };
+        let bounds = if merged { l.content } else { above };
+        draw_diff(frame, file, diff, bounds);
+    }
     if let Mode::Prompt { prompt, text, .. } = &app.mode {
         let (badge, label) = prompt_labels(*prompt);
         let col = display_width(badge) + display_width(label) + display_width(text);
@@ -327,8 +333,8 @@ fn rule_text(app: &App) -> String {
             }
             _ => format!("ide · {} · {key}: navigate", app.project),
         },
-        _ => "h/l: move  j/k or 0/9: config  Enter/1-8: open  n/f/N: new  c: edit  o: settings  x: close  \
-              r: restart  d/y/p: move  z: lazy  s: save  b: hide  L: layout  q: quit"
+        _ => "h/l: move  j/k: config  Enter/1-9: open  n: new terminal  f: new folder  c: config  s: save  b: hide  \
+              q: quit"
             .into(),
     }
 }
@@ -343,7 +349,7 @@ fn mode_badge(app: &App) -> Span<'static> {
 /// Draws the tab list as a bar of two lines: a rule next to the content and
 /// a line with the tabs of one configuration, the one holding the selection
 /// (or the active session). The rule's ends name the previous and next
-/// configurations, reached with 0 and 9. Folders show their open contents in
+/// configurations, reached with k and j. Folders show their open contents in
 /// brackets. When `merged`, the tab line also is the status line and starts
 /// with the mode badge. Returns where the info panel hangs from.
 fn bar(frame: &mut Frame, app: &App, rows: &[Row], rect: Rect, merged: bool) -> Anchor {
@@ -380,7 +386,7 @@ fn bar(frame: &mut Frame, app: &App, rows: &[Row], rect: Rect, merged: bool) -> 
     // session on that side failed or exited.
     let mut left: Vec<(String, Style)> = vec![("─".into(), dim)];
     if shown > 0 {
-        left.push((format!(" 0 ‹ {}", name(shown - 1)), dim));
+        left.push((format!(" ‹ {}", name(shown - 1)), dim));
         if let Some((glyph, color)) = trouble(starts[..shown].iter().flat_map(|&s| app.config_sessions(s))) {
             left.push((format!(" {glyph}"), Style::new().fg(color)));
         }
@@ -392,7 +398,7 @@ fn bar(frame: &mut Frame, app: &App, rows: &[Row], rect: Rect, merged: bool) -> 
         if let Some((glyph, color)) = trouble(starts[shown + 1..].iter().flat_map(|&s| app.config_sessions(s))) {
             right.push((format!("{glyph} "), Style::new().fg(color)));
         }
-        right.push((format!("{} › 9 ", name(shown + 1)), dim));
+        right.push((format!("{} › ", name(shown + 1)), dim));
     }
     right.push(("─".into(), dim));
     let ends = |parts: &[(String, Style)]| parts.iter().map(|(t, _)| t.width()).sum::<usize>();
@@ -427,7 +433,7 @@ fn bar(frame: &mut Frame, app: &App, rows: &[Row], rect: Rect, merged: bool) -> 
             continue;
         }
         numbered += 1;
-        let number = if numbered <= 8 { format!("{numbered} ") } else { String::new() };
+        let number = if numbered <= 9 { format!("{numbered} ") } else { String::new() };
         let child = matches!(row, Row::Session { child: Some(_), .. });
         if in_folder && !child {
             parts.push((" ]".into(), dim));
@@ -549,6 +555,20 @@ fn info_panel(frame: &mut Frame, app: &App, rows: &[Row], anchor: Anchor, bounds
         lines.push(Line::styled(error.to_string(), Style::new().fg(Color::Red)));
     }
     lines.push(Line::default());
+    // A window's buttons follow its settings, one per line as j/k moves,
+    // lined up with the values.
+    if let Some((field, ..)) = edit {
+        let fields = app.fields(target).len();
+        for (i, button) in app.buttons(target).into_iter().enumerate() {
+            let style = if field == fields + i { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
+            lines.push(Line::from(vec![
+                label(""),
+                Span::styled(format!("[{}] ", button.key()), Style::new().fg(Color::Yellow)),
+                Span::styled(button.label(), style),
+            ]));
+        }
+        lines.push(Line::default());
+    }
     let config = app.config_of(target);
     match target {
         Row::Session { .. } => {
@@ -586,8 +606,24 @@ fn info_panel(frame: &mut Frame, app: &App, rows: &[Row], anchor: Anchor, bounds
             }
         }
     }
+    let hint = |text: &str| Line::styled(text.to_string(), Style::new().fg(Color::DarkGray));
     if edit.is_some() {
-        lines.push(Line::styled("Enter: change  j/k: field  Esc: back", Style::new().fg(Color::DarkGray)));
+        lines.push(hint("j/k: choose  Enter: change or press  Esc: back"));
+    } else {
+        // The keys that act on the selected row, so the status line can
+        // keep to the general ones.
+        lines.push(Line::default());
+        let first = match target {
+            Row::Session { .. } => "e: edit  r: restart  x: close",
+            Row::Folder(_) => "Enter: fold  e: edit  x: close",
+            Row::Config(0) => "e: edit",
+            Row::Config(_) => "e: edit  x: close",
+        };
+        lines.push(hint(first));
+        lines.push(hint(match target {
+            Row::Config(_) => "p/P: paste below/above",
+            _ => "d/y: cut/copy  p/P: paste below/above",
+        }));
     }
 
     // The panel overlaps the tab list's border so it hangs off it.
@@ -629,6 +665,44 @@ fn info_panel(frame: &mut Frame, app: &App, rows: &[Row], anchor: Anchor, bounds
     let (line, col) = cursor_line?;
     let (cx, cy) = (rect.x + 1 + col as u16, rect.y + 1 + line as u16);
     (cx < rect.x + rect.width - 1 && cy < rect.y + rect.height - 1).then_some((cx, cy))
+}
+
+/// What saving over `file` would change, in a box in the middle of `bounds`.
+fn draw_diff(frame: &mut Frame, file: &str, diff: &[String], bounds: Rect) {
+    let room = usize::from(bounds.height.saturating_sub(4));
+    let mut lines: Vec<Line> = diff
+        .iter()
+        .take(if diff.len() > room { room.saturating_sub(1) } else { room })
+        .map(|line| {
+            let color = match line.chars().next() {
+                Some('+') => Color::Green,
+                Some('-') => Color::Red,
+                _ => Color::DarkGray,
+            };
+            Line::styled(line.clone(), Style::new().fg(color))
+        })
+        .collect();
+    if diff.len() > lines.len() {
+        let more = diff.len() - lines.len();
+        lines.push(Line::styled(format!("… {more} more line(s)"), Style::new().fg(Color::DarkGray)));
+    }
+    lines.push(Line::default());
+    lines.push(Line::styled("y: overwrite  n/Esc: keep the file", Style::new().fg(Color::DarkGray)));
+    let title = format!(" ./{file} exists; saving changes it: ");
+    let widest = lines.iter().map(Line::width).max().unwrap_or(0).max(display_width(&title));
+    let width = (widest as u16 + 4).min(bounds.width);
+    let height = (lines.len() as u16 + 2).min(bounds.height);
+    if width < 10 || height < 3 {
+        return;
+    }
+    let x = bounds.x + (bounds.width - width) / 2;
+    let rect = Rect { x, y: bounds.y + (bounds.height - height) / 2, width, height };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(truncate(&title, usize::from(width) - 2))
+        .padding(Padding::horizontal(1));
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
 
 /// The startup question when several configurations set `override`: a box
@@ -731,7 +805,7 @@ fn status_line(app: &App) -> Line<'_> {
             let hint = match (&app.message, input) {
                 (Some(message), _) => format!(" {message}"),
                 (None, Some(_)) => " Enter: save  Esc: cancel  Ctrl+U: clear".into(),
-                (None, None) => " j/k: field  Enter/Space: change  Esc: back".into(),
+                (None, None) => " j/k: choose  Enter/Space: change or press  [key]: button  Esc: back".into(),
             };
             Line::from(vec![badge(" EDIT ", Color::Cyan), Span::raw(hint)])
         }
@@ -755,7 +829,7 @@ fn status_line(app: &App) -> Line<'_> {
                 }
                 (Confirm::Close, _) => format!("Close running {name:?}?"),
                 (Confirm::Restart, _) => format!("Restart running {name:?}?"),
-                (Confirm::Overwrite(file), _) => format!("Overwrite ./{file}?"),
+                (Confirm::Overwrite { file, .. }, _) => format!("Overwrite ./{file}? (see the changes)"),
                 (Confirm::Quit, _) => {
                     let n = running(&mut app.sessions());
                     format!("Quit ide and stop {n} running session(s)?")
@@ -769,14 +843,13 @@ fn status_line(app: &App) -> Line<'_> {
                 Some(message) => Span::raw(format!(" {message}")),
                 None => {
                     let moves = if app.layout().is_bar() {
-                        "h/l: move  j/k or 0/9: config  Enter/1-8: open/fold"
+                        "h/l: move  j/k: config  Enter/1-9: open/fold"
                     } else {
                         "j/k: move  h/l: config  Enter/1-9: open/fold"
                     };
                     Span::raw(format!(
-                        " {moves}  n/f/N: new shell/folder/config  c: edit  \
-                         o: config settings  x: close  r: restart  d/y/p/P: cut/copy/paste  z: lazy  s: save  \
-                         b: tab list  L: layout  q: quit  Esc: back"
+                        " {moves}  n: new terminal  f: new folder  s: save  c: config  b: tab list  \
+                         q: quit  Esc: back"
                     ))
                 }
             },

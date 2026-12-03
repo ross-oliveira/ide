@@ -106,7 +106,7 @@ pub enum Layout {
 }
 
 impl Layout {
-    /// In the order `L` cycles through them, the default first.
+    /// In the order the Layout setting cycles through them, the default first.
     pub const ALL: [Layout; 4] = [Layout::Bottom, Layout::Top, Layout::Left, Layout::Right];
 
     pub fn name(self) -> &'static str {

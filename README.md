@@ -78,8 +78,9 @@ git clone https://github.com/ross-oliveira/ide && cd ide
 directories are not searched), then every `ide.<name>.json` there, in name
 order (see [Several configs](#several-configs)). `ide other.json` reads only
 that file (relative to the current directory, which stays the project
-directory). Everything below can also be set up from inside `ide` (`c`, `o`,
-`n`, `f`, `N`, then `s` to save), so you never have to write the JSON by hand.
+directory). Everything below can also be set up from inside `ide` (`n`, `f`, `e`
+and `c` while navigating, then Save in the config window), so you never have
+to write the JSON by hand.
 See [`examples/ide.json`](examples/ide.json):
 
 ```json
@@ -160,42 +161,49 @@ by `ide` and never reach a session:
 | `j` / `k`, Down / Up | Move the selection |
 | `h` / `l`, Left / Right | Jump to the start of this config (or else the previous one) / to the next config |
 | | In a `top` or `bottom` bar, `h`/`l` and `j`/`k` swap and digits differ (see [Layouts](#layouts)) |
-| `Enter` | Open the selected session, collapse / expand the selected folder, or edit the selected config |
+| `Enter` | Open the selected session, collapse / expand the selected folder, or open the selected config's window |
 | `1`–`9` | Open that row's session, or collapse / expand that row's folder |
 | `n` | New shell in the project directory: inside the selected folder if it is expanded, otherwise at the end of the selected config |
 | `f` | New folder at the end of the selected config (type a name, Enter; an empty name gives `Folder`) |
-| `N` | New config `ide.<name>.json` (type the name), added at the end and saved with `s` |
+| `s` | Save the selected config to its file, like Save in its window (see below) |
 | `x` | Close the selected session, a folder with all its sessions, or a config with all of its (asks first if any is running). Closing a config only affects this run; its file stays |
 | `r` | Restart the selected session (asks first if it is running) |
-| `c` | Edit the selected session, folder or config (see below) |
-| `o` | Edit the settings of the config the selection belongs to, including the main one |
+| `e` | Open the window of the selected session or folder (on a config divider: that config's) |
+| `c` | Open the window of the config the selection belongs to, including the main one: its settings, Save as, New config |
 | `d` | Cut the selected session or folder (marks it dimmed; `d` again cancels) |
 | `y` | Copy the selected session or folder |
 | `p` / `P` | Paste below / above the selection |
-| `z` | Toggle lazy start for the selected session |
-| `s` | Save the selected config (see below) |
 | `b` | Toggle the tab list |
-| `L` | Next layout: bottom, top, left, right (keep it by saving the main config) |
 | `q` | Quit (asks first if sessions are running) |
 | `Esc` / navigation key | Back to Terminal mode |
 
-**Info and editing:** while navigating, a panel next to the sidebar shows the
+**Info and windows:** while navigating, a panel next to the sidebar shows the
 selected row: for a session its command, directory, lazy setting, status and
 config file; for a folder its sessions; for a config its file and settings.
-`c` turns the panel into a form: `j`/`k` choose a field, Enter (or Space)
-changes it, Esc goes back. Text fields (names, command, directory, navigation
-key) are typed in: Enter applies, Esc cancels. The rest toggle or cycle.
+Below that it lists the keys that act on that row (`e`, `r`, `x`, `d`/`y`,
+`p`/`P`), so the status line only shows the general ones.
+`e` (or `c` for the config) turns the panel into that row's window: its
+settings, then its buttons. `j`/`k` choose a setting or button, Enter (or
+Space) changes the setting or presses the button, Esc goes back. Each button
+also has a key, shown in brackets, such as `x` for Close. Text
+settings (names, command, directory, navigation key) are typed in: Enter
+applies, Esc cancels. The rest toggle or cycle.
 
-| Edit | Fields |
-| --- | --- |
-| Session | Name, Command (empty: an interactive shell), Directory (relative to the project; `.` is the project), Lazy |
-| Folder | Name |
-| Config | Name (not for `ide.json`; renaming `local` to `mine` saves to `ide.mine.json`, the old file stays), Override, Navigation key, Layout, Tab list, Icons |
+| Window | Settings | Buttons |
+| --- | --- | --- |
+| Session | Name, Command (empty: an interactive shell), Directory (relative to the project; `.` is the project), Lazy | `r` Restart, `x` Close |
+| Folder | Name | `n` New terminal in it, `x` Close |
+| Config | Name (not for `ide.json`; renaming `local` to `mine` saves to `ide.mine.json`, the old file stays), Override, Navigation key, Layout, Tab list, Icons | `s` Save (as `s` while navigating), `a` Save as…, `N` New config, `x` Close (not the main config) |
+
+A button closes the window and does its job, asking first where `x` or `r`
+would. New config asks for the name of `ide.<name>.json` and adds it at the
+end. The config window is for its settings; its terminals and folders are
+changed in the list (`n`, `f`, `x`, `d`/`p`, `e`).
 
 A new command or directory applies when the session next starts (`r`).
 Navigation key, layout, tab list and icon changes to the main config apply at once;
 `override` applies the next time `ide` starts. Nothing is written until you
-save with `s`.
+save.
 
 **Moving and copying:** `d` then `p` moves a session or folder without
 stopping it, so this is how you reorder the sidebar and move sessions into
@@ -209,7 +217,7 @@ Folders do not nest, so a folder always lands at the top level. `y` copies
 only the configuration: each `p` starts a new session with the same name,
 command and directory, or a new folder of them.
 
-**Lazy sessions** (`"lazy": true`, or `z`) wait for their first opening before
+**Lazy sessions** (`"lazy": true`, or Lazy in the session's window) wait for their first opening before
 running their command, which keeps rarely used servers or builds from
 starting with `ide`. The session shown at startup always starts. Turning lazy
 off on a session that has not started yet starts it; turning it on for a
@@ -231,13 +239,12 @@ start. The status line shows the mode, shortcuts and why a session stopped.
 
 ### Layouts
 
-`layout` (or `L` while navigating, or the Layout field of the main config)
-puts the tab list in a bar along the `bottom` (the default) or `top`, or in a
+`layout` (or the Layout setting in the main config's window, `c`) puts the tab list in a bar along the `bottom` (the default) or `top`, or in a
 sidebar on the `left` or `right`:
 
 ```
  ⋮ (the active session)
-─ 0 ‹ main ✗ ─ ide · my-project · Ctrl+Space: navigate ─────── zz › 9 ─
+─ ‹ main ✗ ─ ide · my-project · Ctrl+Space: navigate ─────────── zz › ─
  TERMINAL  local: 1 Notes ●  2 ▾ Web [ 3 Dev ●  4 Shell ● ]
 ```
 
@@ -258,8 +265,7 @@ from the sidebar's:
 | --- | --- |
 | `h` / `l`, Left / Right | Previous / next tab of the config shown (stops at its ends) |
 | `j` / `k`, Down / Up | Next / previous config |
-| `1`–`8` | Open that session or fold that folder of the config shown (each config numbers from 1) |
-| `0` / `9` | Previous / next config |
+| `1`–`9` | Open that session or fold that folder of the config shown (each config numbers from 1) |
 
 Everything else is the same, and the info panel sits above (or below) the
 bar, by the selected tab.
@@ -273,13 +279,15 @@ sessions.
 
 ### Saving the layout
 
-`s` writes the config the selection belongs to: its sessions and folders
-(names, commands, working directories, collapsed and lazy state) and its
-settings. Other configs are not touched. The prompt starts with that config's
-file (`ide.json`, `ide.local.json`, …); the name must be a
-plain file name, since files are only saved in the current directory, and
-`.json` is added if missing. An existing file is replaced only after
-confirmation. Settings at their default are left out of the file. A file
+`s` (or Save in a config's window) writes that config to its file
+(`ide.json`, `ide.local.json`, …): its sessions and folders (names,
+commands, working directories, collapsed and lazy state) and its settings.
+Other configs are not touched. Save as (`c` `a`) asks for the file name,
+starting with the config's own; it must be a plain file name, since files
+are only saved in the current directory, and `.json` is added if missing.
+Before replacing an existing file, `ide` shows what would change (removed
+lines `-`, added lines `+`) and asks; if nothing would change it says so and
+writes nothing. Settings at their default are left out of the file. A file
 named neither `ide.json` nor `ide.<name>.json` is not opened automatically;
 open it with `ide <file>.json`.
 Ad hoc shells are saved as tabs without a `command`.

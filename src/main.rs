@@ -21,10 +21,10 @@ Only run ide with configurations you trust: they run arbitrary commands.
 Keys: the navigation key (default Ctrl+Space) toggles Navigation mode, where
 j/k select, h/l jump between configs (the other way round in a top or
 bottom bar), Enter
-or 1-9 open a session or fold a folder, n/f/N add a shell, folder or config,
-c edits the selection, o edits its config, x closes, r restarts, d/y/p cut,
-copy and paste, z toggles lazy start, s saves the selected config, b toggles
-the tab list, L changes the layout and q quits.
+or 1-9 open a session or fold a folder, n adds a new terminal, f a new
+folder, e opens the selection's window, c its config's window, x closes,
+r restarts, d/y/p cut, copy and paste, s saves the selected config, b toggles
+the tab list and q quits.
 See README.md for details.";
 
 /// Restores the host terminal when dropped, including during unwinding.

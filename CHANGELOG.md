@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Fewer keys in Navigation mode. Changes to a session, folder or config are made in its window: `e` opens the selected session's or folder's, `c` the config's (it was `o`). Each window lists its settings and then its buttons, which also have keys: Restart and Close for a session; New terminal and Close for a folder; Save, Save as…, New config and Close for a config.
+- Gone from Navigation mode: `N` (New config in the config window), `z` (the Lazy setting) and `L` (the Layout setting of the main config).
+- `s` saves the selected config to its own file without asking for the name; Save as… in the config window (`c` `a`) asks for it.
+- In a top or bottom bar, `0` and `9` no longer switch configs (`k` and `j` do), so `1`–`9` all pick tabs.
+
+### Added
+
+- The info panel lists the keys for the selected row (edit, restart, close, cut, copy, paste); the status line keeps the general ones.
+- Saving over an existing file shows what would change, as a diff, before asking. Saving without changes writes nothing and says so.
+
 ## 0.4.0 - 2026-12-02
 
 ### Changed

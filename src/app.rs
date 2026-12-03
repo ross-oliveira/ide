@@ -50,7 +50,12 @@ pub enum Confirm {
     Close,
     Restart,
     Quit,
-    Overwrite(String),
+    /// Saving over an existing file: its name, and what would change (see
+    /// `diff_lines`).
+    Overwrite {
+        file: String,
+        diff: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,8 +80,8 @@ pub enum Action {
     NewConfig(String),
     Close(usize),
     Restart(usize),
-    /// Open the save prompt, filled with the file of the selected config.
-    StartSave,
+    /// Save the selected configuration to its own file.
+    SaveSelected,
     Save {
         file: String,
         overwrite: bool,
@@ -90,14 +95,11 @@ pub enum Action {
         row: usize,
         after: bool,
     },
-    ToggleLazy(usize),
-    /// Open the settings form of the row.
+    /// Open the window of the row: its settings and buttons.
     Edit(usize),
-    /// Open the settings of the configuration the row belongs to.
+    /// Open the window of the configuration the row belongs to.
     EditConfig(usize),
     ToggleSidebar,
-    /// Move the tab list to the next layout: bottom, top, left, right.
-    CycleLayout,
     Quit,
 }
 
@@ -134,36 +136,36 @@ pub fn bar_move(mode: &mut Mode, down: bool, rows: &[NavRow]) {
     }
 }
 
-/// Digits in a top or bottom bar, which shows one configuration at a time:
-/// 1-8 pick that configuration's sessions and folders, 0 and 9 go to the
-/// previous and next configuration.
-pub fn bar_digit(mode: &mut Mode, digit: char, rows: &[NavRow]) -> Action {
-    let Mode::Navigation { selected, .. } = mode else { return Action::None };
+/// j/k in a top or bottom bar, which shows one configuration at a time:
+/// the start of the next or previous configuration.
+pub fn bar_config(mode: &mut Mode, next: bool, rows: &[NavRow]) {
+    let Mode::Navigation { selected, .. } = mode else { return };
     let config = rows.get(*selected).map_or(0, |r| r.config);
     let start = |c| rows.iter().position(|r| r.config == c);
-    let jump = match digit {
-        '0' => (0..config).rev().find_map(start),
-        '9' => rows.iter().position(|r| r.config > config),
-        _ => {
-            let n = digit as usize - '1' as usize;
-            let numbered = rows.iter().enumerate().filter(|(_, r)| r.config == config && r.kind != RowKind::Config);
-            return match numbered.map(|(i, r)| (i, r.kind)).nth(n) {
-                Some((i, RowKind::Folder { collapsed })) => {
-                    *selected = i;
-                    Action::SetCollapsed(i, !collapsed)
-                }
-                Some((i, _)) => {
-                    *mode = Mode::Terminal;
-                    Action::Activate(i)
-                }
-                None => Action::None,
-            };
-        }
-    };
+    let jump = if next { rows.iter().position(|r| r.config > config) } else { (0..config).rev().find_map(start) };
     if let Some(r) = jump {
         *selected = r;
     }
-    Action::None
+}
+
+/// Digits in a top or bottom bar: 1-9 pick the shown configuration's
+/// sessions and folders.
+pub fn bar_digit(mode: &mut Mode, digit: char, rows: &[NavRow]) -> Action {
+    let Mode::Navigation { selected, .. } = mode else { return Action::None };
+    let config = rows.get(*selected).map_or(0, |r| r.config);
+    let n = digit as usize - '1' as usize;
+    let numbered = rows.iter().enumerate().filter(|(_, r)| r.config == config && r.kind != RowKind::Config);
+    match numbered.map(|(i, r)| (i, r.kind)).nth(n) {
+        Some((i, RowKind::Folder { collapsed })) => {
+            *selected = i;
+            Action::SetCollapsed(i, !collapsed)
+        }
+        Some((i, _)) => {
+            *mode = Mode::Terminal;
+            Action::Activate(i)
+        }
+        None => Action::None,
+    }
 }
 
 /// Applies a key press to the mode. `active_row` is the row showing the
@@ -192,7 +194,7 @@ pub fn navigate(mode: &mut Mode, key: &KeyEvent, nav_key: &KeyBinding, rows: &[N
                 Confirm::Close => Action::Close(sel),
                 Confirm::Restart => Action::Restart(sel),
                 Confirm::Quit => Action::Quit,
-                Confirm::Overwrite(file) => Action::Save { file, overwrite: true },
+                Confirm::Overwrite { file, .. } => Action::Save { file, overwrite: true },
             },
             KeyCode::Char('n') | KeyCode::Esc => Action::None,
             _ => {
@@ -207,7 +209,6 @@ pub fn navigate(mode: &mut Mode, key: &KeyEvent, nav_key: &KeyBinding, rows: &[N
     let row = rows.get(sel).copied();
     let kind = row.map(|r| r.kind);
     let ask = |c, action| if row.is_some_and(|r| r.running) { (Some(c), Action::None) } else { (None, action) };
-    let prompt = |prompt, text: &str| Mode::Prompt { selected: sel, prompt, text: text.into(), error: None };
     let (new_confirm, action) = match key.code {
         KeyCode::Char('j') | KeyCode::Down => (None, select(mode, (sel + 1).min(rows.len().saturating_sub(1)))),
         KeyCode::Char('k') | KeyCode::Up => (None, select(mode, sel.saturating_sub(1))),
@@ -250,25 +251,22 @@ pub fn navigate(mode: &mut Mode, key: &KeyEvent, nav_key: &KeyBinding, rows: &[N
         }
         KeyCode::Char('n') => (None, Action::NewShell(sel)),
         KeyCode::Char('f') => {
-            *mode = prompt(Prompt::NewFolder, "");
+            *mode = Mode::Prompt { selected: sel, prompt: Prompt::NewFolder, text: String::new(), error: None };
             return Action::None;
         }
-        KeyCode::Char('N') => {
-            *mode = prompt(Prompt::NewConfig, "");
-            return Action::None;
-        }
-        KeyCode::Char('c') if row.is_some() => (None, Action::Edit(sel)),
-        KeyCode::Char('o') => (None, Action::EditConfig(sel)),
-        KeyCode::Char('s') => (None, Action::StartSave),
+        // Everything else that changes a session, folder or configuration
+        // is in its window.
+        KeyCode::Char('e') if row.is_some() => (None, Action::Edit(sel)),
+        KeyCode::Char('c') => (None, Action::EditConfig(sel)),
+        // The same as Save in the config window, for convenience.
+        KeyCode::Char('s') => (None, Action::SaveSelected),
         KeyCode::Char('x') => ask(Confirm::Close, Action::Close(sel)),
         KeyCode::Char('d') => (None, Action::Cut(sel)),
         KeyCode::Char('y') => (None, Action::Copy(sel)),
         KeyCode::Char('p') => (None, Action::Paste { row: sel, after: true }),
         KeyCode::Char('P') => (None, Action::Paste { row: sel, after: false }),
-        KeyCode::Char('z') if kind == Some(RowKind::Session) => (None, Action::ToggleLazy(sel)),
         KeyCode::Char('r') if kind == Some(RowKind::Session) => ask(Confirm::Restart, Action::Restart(sel)),
         KeyCode::Char('b') => (None, Action::ToggleSidebar),
-        KeyCode::Char('L') => (None, Action::CycleLayout),
         KeyCode::Char('q') if rows.iter().any(|r| r.running) => (Some(Confirm::Quit), Action::None),
         KeyCode::Char('q') => (None, Action::Quit),
         KeyCode::Esc => {
@@ -465,6 +463,99 @@ pub struct Field {
     pub value: String,
     /// The text a text field starts editing with.
     pub raw: String,
+}
+
+/// An action in a window, below its settings: chosen with j/k and Enter,
+/// or with its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    Restart,
+    Close,
+    /// A new shell in the folder.
+    NewShell,
+    NewConfig,
+    /// Save the configuration to its own file.
+    Save,
+    /// Save the configuration under another file name.
+    SaveAs,
+}
+
+impl Button {
+    pub fn key(self) -> char {
+        match self {
+            Button::Restart => 'r',
+            Button::Close => 'x',
+            Button::NewShell => 'n',
+            Button::NewConfig => 'N',
+            Button::Save => 's',
+            Button::SaveAs => 'a',
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Button::Restart => "Restart",
+            Button::Close => "Close",
+            Button::NewShell => "New terminal in it",
+            Button::NewConfig => "New config",
+            Button::Save => "Save",
+            Button::SaveAs => "Save as…",
+        }
+    }
+}
+
+/// The changes from `old` to `new`, line by line: `- ` removed, `+ ` added
+/// and `  ` unchanged, keeping two unchanged lines around each change; `…`
+/// stands for the unchanged lines left out.
+pub fn diff_lines(old: &str, new: &str) -> Vec<String> {
+    const CONTEXT: usize = 2;
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let mut ops = Vec::new();
+    // Config files are small; a huge one is shown as replaced outright.
+    if a.len() * b.len() > 1_000_000 {
+        ops.extend(a.iter().map(|l| ('-', *l)));
+        ops.extend(b.iter().map(|l| ('+', *l)));
+    } else {
+        // lcs[i][j]: length of the longest common subsequence of a[i..] and b[j..].
+        let mut lcs = vec![vec![0u32; b.len() + 1]; a.len() + 1];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                lcs[i][j] = if a[i] == b[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() || j < b.len() {
+            if i < a.len() && j < b.len() && a[i] == b[j] {
+                ops.push((' ', a[i]));
+                (i, j) = (i + 1, j + 1);
+            } else if i < a.len() && (j == b.len() || lcs[i + 1][j] >= lcs[i][j + 1]) {
+                ops.push(('-', a[i]));
+                i += 1;
+            } else {
+                ops.push(('+', b[j]));
+                j += 1;
+            }
+        }
+    }
+    let near_change =
+        |k: usize| ops[k.saturating_sub(CONTEXT)..(k + CONTEXT + 1).min(ops.len())].iter().any(|o| o.0 != ' ');
+    let mut out = Vec::new();
+    let mut skipped = false;
+    for (k, (op, line)) in ops.iter().enumerate() {
+        if near_change(k) {
+            if skipped {
+                out.push("…".to_string());
+            }
+            out.push(format!("{op} {line}"));
+            skipped = false;
+        } else {
+            skipped = true;
+        }
+    }
+    if skipped {
+        out.push("…".to_string());
+    }
+    out
 }
 
 pub struct App {
@@ -835,16 +926,24 @@ impl App {
     }
 
     /// Writes the selected configuration to `file` in the project directory,
-    /// asking before replacing an existing file.
+    /// asking before replacing an existing file, with what would change.
     fn save(&mut self, file: String, overwrite: bool) {
         let path = self.root.join(&file);
+        let text = self.snapshot(self.selected_config()).to_json(&self.root);
         if !overwrite && path.symlink_metadata().is_ok() {
+            let diff = match std::fs::read_to_string(&path) {
+                Ok(old) if old == text => {
+                    self.message = Some(format!("{file} is already up to date"));
+                    return;
+                }
+                Ok(old) => diff_lines(&old, &text),
+                Err(e) => vec![format!("(cannot read it: {e})")],
+            };
             if let Mode::Navigation { confirm, .. } = &mut self.mode {
-                *confirm = Some(Confirm::Overwrite(file));
+                *confirm = Some(Confirm::Overwrite { file, diff });
             }
             return;
         }
-        let text = self.snapshot(self.selected_config()).to_json(&self.root);
         let found = file == config::FILE_NAME || config::section_name(&file).is_some();
         self.message = Some(match std::fs::write(&path, text) {
             Ok(()) if found => format!("Saved {file}"),
@@ -915,8 +1014,8 @@ impl App {
         let before = self.mode.clone();
         let (nav_key, active_row) = (self.nav_key(), self.active_row(&rows));
         // A bar runs sideways and shows one configuration at a time: h/l
-        // move along it, j/k switch configurations (like 9/0), and digits
-        // count within it.
+        // move along it, j/k switch configurations, and digits count within
+        // it.
         let bar = matches!(self.mode, Mode::Navigation { confirm: None, .. })
             && self.layout().is_bar()
             && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -925,9 +1024,11 @@ impl App {
                 bar_move(&mut self.mode, matches!(key.code, KeyCode::Char('l') | KeyCode::Right), &nav_rows);
                 Action::None
             }
-            KeyCode::Char('j') | KeyCode::Down if bar => bar_digit(&mut self.mode, '9', &nav_rows),
-            KeyCode::Char('k') | KeyCode::Up if bar => bar_digit(&mut self.mode, '0', &nav_rows),
-            KeyCode::Char(c @ '0'..='9') if bar && key.modifiers.is_empty() => bar_digit(&mut self.mode, c, &nav_rows),
+            KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up if bar => {
+                bar_config(&mut self.mode, matches!(key.code, KeyCode::Char('j') | KeyCode::Down), &nav_rows);
+                Action::None
+            }
+            KeyCode::Char(c @ '1'..='9') if bar && key.modifiers.is_empty() => bar_digit(&mut self.mode, c, &nav_rows),
             _ => navigate(&mut self.mode, key, &nav_key, &nav_rows, active_row),
         };
         self.dirty |= self.mode != before;
@@ -979,17 +1080,13 @@ impl App {
                 }
             }
             Action::Restart(r) => {
-                if let Some(Row::Session { item, child }) = row(r)
-                    && let Some(s) = session_mut(&mut self.items, item, child)
-                {
-                    session::stop_all(&mut [&mut *s], STOP_GRACE);
-                    s.start(self.content_size, &self.events);
+                if let Some(r) = row(r) {
+                    self.restart(r);
                 }
             }
-            Action::StartSave => {
+            Action::SaveSelected => {
                 let Item::Config(c) = &self.items[self.selected_config()] else { return };
-                let text = c.file.chars().take(PROMPT_MAX_CHARS).collect();
-                self.mode = Mode::Prompt { selected: self.selected_row(), prompt: Prompt::Save, text, error: None };
+                self.save(c.file.clone(), false);
             }
             Action::Save { file, overwrite } => self.save(file, overwrite),
             Action::Cut(r) | Action::Copy(r) if matches!(row(r), Some(Row::Config(_))) => {
@@ -1022,11 +1119,6 @@ impl App {
                     self.paste(r, after);
                 }
             }
-            Action::ToggleLazy(r) => {
-                if let Some(Row::Session { item, child }) = row(r) {
-                    self.toggle_lazy(item, child);
-                }
-            }
             Action::Edit(r) => {
                 if let Some(target) = row(r) {
                     self.mode = Mode::Edit { selected: r, target, field: 0, input: None, error: None };
@@ -1039,12 +1131,6 @@ impl App {
             Action::ToggleSidebar => {
                 let c = self.main_config_mut();
                 c.sidebar_visible = !c.sidebar_visible;
-            }
-            Action::CycleLayout => {
-                let c = self.main_config_mut();
-                c.layout = c.layout.next();
-                let name = c.layout.name();
-                self.message = Some(format!("Layout: {name} (L: next; saving the main config keeps it)"));
             }
             Action::Quit => self.quit = true,
         }
@@ -1069,7 +1155,7 @@ impl App {
         let key = header.key();
         self.items.push(header);
         self.select_key(key);
-        self.message = Some(format!("Added {file}: n/f add to it, d/p move into it, s saves it"));
+        self.message = Some(format!("Added {file}: n adds a terminal, f a folder, d/p move into it, s saves it"));
     }
 
     fn toggle_lazy(&mut self, item: usize, child: Option<usize>) {
@@ -1146,6 +1232,17 @@ impl App {
         }
     }
 
+    /// The buttons of a row's window.
+    pub fn buttons(&self, target: Row) -> Vec<Button> {
+        match target {
+            Row::Session { .. } => vec![Button::Restart, Button::Close],
+            Row::Folder(_) => vec![Button::NewShell, Button::Close],
+            // The main configuration can't be closed.
+            Row::Config(0) => vec![Button::Save, Button::SaveAs, Button::NewConfig],
+            Row::Config(_) => vec![Button::Save, Button::SaveAs, Button::NewConfig, Button::Close],
+        }
+    }
+
     fn edit_key(&mut self, key: &KeyEvent) {
         let Mode::Edit { selected, target, field, input, error } = self.mode.clone() else { return };
         if self.nav_key().matches(key) {
@@ -1153,16 +1250,17 @@ impl App {
             return;
         }
         let back = Mode::Navigation { selected, confirm: None };
-        let fields = self.fields(target);
-        let Some(current) = fields.get(field) else {
+        let (fields, buttons) = (self.fields(target), self.buttons(target));
+        let count = fields.len() + buttons.len();
+        if field >= count {
             self.mode = back;
             return;
-        };
+        }
         let (mut field, mut input, mut error) = (field, input, error);
         match input.take() {
             Some(mut text) => match key.code {
                 KeyCode::Esc => error = None,
-                KeyCode::Enter => match self.apply(target, current.id, &text) {
+                KeyCode::Enter => match self.apply(target, fields[field].id, &text) {
                     Ok(()) => error = None,
                     Err(e) => {
                         error = Some(e);
@@ -1176,25 +1274,80 @@ impl App {
                     input = Some(text);
                 }
             },
-            None => match key.code {
-                KeyCode::Char('j') | KeyCode::Down => field = (field + 1).min(fields.len() - 1),
-                KeyCode::Char('k') | KeyCode::Up => field = field.saturating_sub(1),
-                KeyCode::Enter | KeyCode::Char(' ') if current.id.is_text() => {
-                    input = Some(current.raw.chars().take(PROMPT_MAX_CHARS).collect());
-                }
-                KeyCode::Enter | KeyCode::Char(' ') => {
-                    if let Err(e) = self.apply(target, current.id, "") {
-                        error = Some(e);
-                    }
-                }
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    self.mode = back;
+            None => {
+                let pressed = match key.code {
+                    _ if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => None,
+                    KeyCode::Char(c) if c != ' ' => buttons.iter().copied().find(|b| b.key() == c),
+                    KeyCode::Enter | KeyCode::Char(' ') => field.checked_sub(fields.len()).map(|b| buttons[b]),
+                    _ => None,
+                };
+                if let Some(button) = pressed {
+                    self.press(selected, target, button);
                     return;
                 }
-                _ => {}
-            },
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => field = (field + 1).min(count - 1),
+                    KeyCode::Char('k') | KeyCode::Up => field = field.saturating_sub(1),
+                    KeyCode::Enter | KeyCode::Char(' ') if fields[field].id.is_text() => {
+                        input = Some(fields[field].raw.chars().take(PROMPT_MAX_CHARS).collect());
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Err(e) = self.apply(target, fields[field].id, "") {
+                            error = Some(e);
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.mode = back;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
         }
         self.mode = Mode::Edit { selected, target, field, input, error };
+    }
+
+    /// Runs a window's button. The window closes: back to Navigation mode on
+    /// the window's row (where it has one), which then asks a question or
+    /// prompts for a name if the button needs one.
+    fn press(&mut self, selected: usize, target: Row, button: Button) {
+        let sel = self.rows().iter().position(|&r| r == target).unwrap_or(selected);
+        self.mode = Mode::Navigation { selected: sel, confirm: None };
+        let running = match target {
+            Row::Config(i) => self.config_sessions(i).any(Session::is_running),
+            Row::Folder(i) => matches!(&self.items[i], Item::Folder(f) if f.sessions.iter().any(Session::is_running)),
+            Row::Session { .. } => self.row_session(target).is_some_and(Session::is_running),
+        };
+        let prompt = |prompt, text: String| Mode::Prompt { selected: sel, prompt, text, error: None };
+        match button {
+            Button::Restart | Button::Close if running => {
+                let confirm = if button == Button::Restart { Confirm::Restart } else { Confirm::Close };
+                self.mode = Mode::Navigation { selected: sel, confirm: Some(confirm) };
+            }
+            Button::Restart => self.restart(target),
+            Button::Close => self.close(target),
+            Button::NewShell => {
+                let id = self.new_shell(Some(target.item()), self.config_start(target.item()));
+                self.activate(id);
+                self.mode = Mode::Terminal;
+            }
+            Button::NewConfig => self.mode = prompt(Prompt::NewConfig, String::new()),
+            Button::Save => self.save(self.config_of(target).file.clone(), false),
+            Button::SaveAs => {
+                let text = self.config_of(target).file.chars().take(PROMPT_MAX_CHARS).collect();
+                self.mode = prompt(Prompt::Save, text);
+            }
+        }
+    }
+
+    /// Stops and starts a session again.
+    fn restart(&mut self, row: Row) {
+        if let Row::Session { item, child } = row
+            && let Some(s) = session_mut(&mut self.items, item, child)
+        {
+            session::stop_all(&mut [&mut *s], STOP_GRACE);
+            s.start(self.content_size, &self.events);
+        }
     }
 
     /// Changes one setting. Toggles and cycles ignore `text`.
@@ -1612,7 +1765,8 @@ mod tests {
         assert_eq!(run(&mut mode, &[key('r')], &running), [Action::Restart(1)]);
         assert_eq!(run(&mut mode, &[key('q')], &[false, false]), [Action::Quit]);
         // A pending overwrite confirms into a forced save.
-        let mut mode = Mode::Navigation { selected: 0, confirm: Some(Confirm::Overwrite("a.json".into())) };
+        let overwrite = Confirm::Overwrite { file: "a.json".into(), diff: Vec::new() };
+        let mut mode = Mode::Navigation { selected: 0, confirm: Some(overwrite) };
         assert_eq!(run(&mut mode, &[key('y')], &running), [Action::Save { file: "a.json".into(), overwrite: true }]);
     }
 
@@ -1630,22 +1784,38 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_and_lazy_keys() {
+    fn clipboard_keys() {
         let mut mode = nav_mode(1);
-        let keys = [key('d'), key('y'), key('p'), key('P'), key('z')];
+        let keys = [key('d'), key('y'), key('p'), key('P')];
         let actions = run(&mut mode, &keys, &[true, true]);
         let expected = [
             Action::Cut(1),
             Action::Copy(1),
             Action::Paste { row: 1, after: true },
             Action::Paste { row: 1, after: false },
-            Action::ToggleLazy(1),
         ];
         assert_eq!(actions, expected);
         assert_eq!(mode, nav_mode(1), "clipboard keys stay in Navigation mode");
-        // Lazy is a session setting; z does nothing on a folder.
-        let rows = [NavRow { kind: RowKind::Folder { collapsed: false }, running: false, config: 0 }];
-        assert_eq!(run_rows(&mut nav_mode(0), &[key('z')], &rows), [Action::None]);
+    }
+
+    #[test]
+    fn window_keys_are_not_navigation_keys() {
+        // Save as, new configs, lazy and layout are in the windows.
+        let mut mode = nav_mode(0);
+        assert_eq!(run(&mut mode, &[key('s')], &[true]), [Action::SaveSelected]);
+        let keys = [key('N'), key('a'), key('o'), key('z'), key('L'), key('0')];
+        assert!(run(&mut mode, &keys, &[true]).iter().all(|a| *a == Action::None));
+        assert_eq!(mode, nav_mode(0));
+    }
+
+    #[test]
+    fn diffs_show_changes_with_context() {
+        let old = "{\n  a\n  b\n  c\n  d\n  e\n  f\n}";
+        let new = "{\n  a\n  b\n  c\n  d\n  E\n  f\n}\nextra";
+        let expected = ["…", "    c", "    d", "-   e", "+   E", "    f", "  }", "+ extra"];
+        assert_eq!(diff_lines(old, new), expected);
+        assert_eq!(diff_lines("", "x"), ["+ x"]);
+        assert_eq!(diff_lines("x\ny", "y"), ["- x", "  y"]);
     }
 
     fn nav_row(kind: RowKind, running: bool, config: usize) -> NavRow {
@@ -1699,16 +1869,21 @@ mod tests {
         let mut mode = nav_mode(0);
         assert_eq!(run_rows(&mut mode, &[key('3')], &rows), [Action::SetCollapsed(3, true)]);
         assert_eq!(run_rows(&mut mode, &[key('4')], &rows), [Action::Activate(4)]);
-        // Enter and c on a divider open its settings; o opens the config of any row.
+        // Enter and e on a divider open its window; c opens the config of any row.
         let mut mode = nav_mode(2);
-        assert_eq!(run_rows(&mut mode, &[code(KeyCode::Enter), key('c')], &rows), [Action::Edit(2), Action::Edit(2)]);
-        assert_eq!(run_rows(&mut nav_mode(4), &[key('o')], &rows), [Action::EditConfig(4)]);
+        assert_eq!(run_rows(&mut mode, &[code(KeyCode::Enter), key('e')], &rows), [Action::Edit(2), Action::Edit(2)]);
+        assert_eq!(run_rows(&mut nav_mode(4), &[key('c')], &rows), [Action::EditConfig(4)]);
+    }
+
+    fn prompt_mode(prompt: Prompt, text: &str) -> Mode {
+        Mode::Prompt { selected: 0, prompt, text: text.into(), error: None }
     }
 
     #[test]
     fn new_config_prompt() {
-        let mut mode = nav_mode(0);
-        run(&mut mode, &[key('N'), key('a'), key('/'), code(KeyCode::Enter)], &[true]);
+        // The config window's New config button opens the prompt.
+        let mut mode = prompt_mode(Prompt::NewConfig, "");
+        run(&mut mode, &[key('a'), key('/'), code(KeyCode::Enter)], &[true]);
         assert!(matches!(&mode, Mode::Prompt { prompt: Prompt::NewConfig, error: Some(_), .. }), "{mode:?}");
         let actions = run(&mut mode, &[code(KeyCode::Backspace), code(KeyCode::Enter)], &[true]);
         assert_eq!(actions, [Action::None, Action::NewConfig("a".into())]);
@@ -1716,24 +1891,28 @@ mod tests {
 
     #[test]
     fn folder_name_prompt() {
-        let mut mode = nav_mode(0);
-        let keys = [key('f'), key('A'), key('p'), key('x'), code(KeyCode::Backspace), key('i'), key('j')];
+        let mut started = nav_mode(0);
+        assert_eq!(run(&mut started, &[key('f')], &[true]), [Action::None]);
+        assert_eq!(started, prompt_mode(Prompt::NewFolder, ""));
+        let mut mode = prompt_mode(Prompt::NewFolder, "");
+        let keys = [key('A'), key('p'), key('x'), code(KeyCode::Backspace), key('i'), key('j')];
         assert!(run(&mut mode, &keys, &[true]).iter().all(|a| *a == Action::None));
-        assert_eq!(mode, Mode::Prompt { selected: 0, prompt: Prompt::NewFolder, text: "Apij".into(), error: None });
+        assert_eq!(mode, prompt_mode(Prompt::NewFolder, "Apij"));
         assert_eq!(run(&mut mode, &[code(KeyCode::Enter)], &[true]), [Action::NewFolder("Apij".into())]);
         assert_eq!(mode, nav_mode(0));
         // Esc cancels back to Navigation mode; the navigation key leaves it.
-        run(&mut mode, &[key('f'), key('x'), code(KeyCode::Esc)], &[true]);
+        let mut mode = prompt_mode(Prompt::NewFolder, "");
+        run(&mut mode, &[key('x'), code(KeyCode::Esc)], &[true]);
         assert_eq!(mode, nav_mode(0));
-        run(&mut mode, &[key('f'), toggle()], &[true]);
+        let mut mode = prompt_mode(Prompt::NewFolder, "");
+        run(&mut mode, &[toggle()], &[true]);
         assert_eq!(mode, Mode::Terminal);
     }
 
     #[test]
     fn save_prompt_validates_the_file_name() {
-        // The app fills the prompt with the selected config's file.
-        let mut mode = Mode::Prompt { selected: 0, prompt: Prompt::Save, text: "ide.json".into(), error: None };
-        assert_eq!(run(&mut nav_mode(0), &[key('s')], &[true]), [Action::StartSave]);
+        // Save as fills the prompt with the config's file.
+        let mut mode = prompt_mode(Prompt::Save, "ide.json");
         let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
         run(&mut mode, &[ctrl_u, key('a'), key('/'), key('b'), code(KeyCode::Enter)], &[true]);
         let Mode::Prompt { error: Some(_), .. } = &mode else { panic!("expected an error: {mode:?}") };

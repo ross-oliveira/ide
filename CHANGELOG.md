@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.0 - 2026-12-04
+
+### Added
+
+- Select mode, a third mode next to Terminal and Navigation. It replicates the selection features of Neovim's normal and visual modes, with a frozen copy of the whole screen as the buffer.
+- The select key, Ctrl+Alt+Space by default, starts it from any mode; it, `Esc` or `q` goes back. Set it with `selectKey` in the config or Select key in the config window.
+- Motions with counts: `hjkl`, `w b e ge` and `W B E gE`, `0 ^ $ g_`, `f t F T` with `; ,`, `gg G`, `H M L`, `{ }`, Ctrl+D/U.
+- Search: `/ ? n N * #`; lowercase searches ignore case.
+- Selections: `v`, `V`, Ctrl+V (a block of columns, which copies text from one window of a TUI without its neighbours), `o`/`O`, `gv`, and the text objects `iw aw iW aW`, quotes and brackets.
+- Copying: `y` copies the selection, `yy`/`Y` whole lines, `y` with a motion or text object as far as it goes. The text goes to the system clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`; OSC 52 over SSH or without them).
+- Pasting: `p` pastes the selection or the last copied text into the active terminal and goes back to Terminal mode.
+- Terminal and Navigation mode show the select key in their status line and bar.
+
 ## 0.5.0 - 2026-12-03
 
 ### Changed

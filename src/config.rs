@@ -9,6 +9,8 @@ pub const FILE_NAME: &str = "ide.json";
 #[derive(Debug)]
 pub struct Config {
     pub navigation_key: KeyBinding,
+    /// The key that starts Select mode, from any mode.
+    pub select_key: KeyBinding,
     pub sidebar_visible: bool,
     pub icons: Icons,
     /// Where the list of tabs is drawn.
@@ -23,6 +25,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             navigation_key: KeyBinding::parse(DEFAULT_KEY).expect("valid default key"),
+            select_key: KeyBinding::parse(DEFAULT_SELECT_KEY).expect("valid default key"),
             sidebar_visible: true,
             icons: Icons::Auto,
             layout: Layout::Bottom,
@@ -33,6 +36,7 @@ impl Default for Config {
 }
 
 const DEFAULT_KEY: &str = "ctrl+space";
+const DEFAULT_SELECT_KEY: &str = "ctrl+alt+space";
 
 /// A configuration together with the file it comes from (relative to the
 /// project directory) and is saved to.
@@ -136,6 +140,8 @@ struct RawConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     navigation_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    select_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     sidebar_visible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     icons: Option<String>,
@@ -216,6 +222,13 @@ impl Config {
         let navigation_key = KeyBinding::parse(key_text).ok_or_else(|| {
             format!("invalid navigationKey {key_text:?} (examples: \"ctrl+space\", \"ctrl+g\", \"alt+n\", \"f12\")")
         })?;
+        let key_text = raw.select_key.as_deref().unwrap_or(DEFAULT_SELECT_KEY);
+        let select_key = KeyBinding::parse(key_text).ok_or_else(|| {
+            format!("invalid selectKey {key_text:?} (examples: \"ctrl+alt+space\", \"ctrl+s\", \"alt+v\", \"f11\")")
+        })?;
+        if select_key == navigation_key {
+            return Err(format!("selectKey and navigationKey are both {key_text:?}"));
+        }
         let icons = match raw.icons.as_deref() {
             None | Some("auto") => Icons::Auto,
             Some("on") => Icons::On,
@@ -261,6 +274,7 @@ impl Config {
         }
         Ok(Config {
             navigation_key,
+            select_key,
             sidebar_visible: raw.sidebar_visible.unwrap_or(true),
             icons,
             layout,
@@ -286,6 +300,7 @@ impl Config {
         };
         let raw = RawConfig {
             navigation_key: Some(key_text(&self.navigation_key)).filter(|k| k != DEFAULT_KEY),
+            select_key: Some(key_text(&self.select_key)).filter(|k| k != DEFAULT_SELECT_KEY),
             sidebar_visible: (!self.sidebar_visible).then_some(false),
             overrides: self.overrides.then_some(true),
             icons: match self.icons {
@@ -447,6 +462,7 @@ mod tests {
             let c = parse(text).unwrap();
             assert!(c.sidebar_visible && !c.overrides);
             assert_eq!(c.navigation_key, KeyBinding::parse("ctrl+space").unwrap());
+            assert_eq!(c.select_key, KeyBinding::parse("ctrl+alt+space").unwrap());
             assert!(c.entries.is_empty());
             // Defaults are left out when saving.
             assert_eq!(c.to_json(Path::new("/proj")), "{\n  \"tabs\": []\n}\n");
@@ -513,6 +529,8 @@ mod tests {
             (r#"{"tabs":[{"name":"f","tabs":[{"name":"g","tabs":[]}]}]}"#, "tabs[0] (\"f\").tabs[0]: folders cannot"),
             (r#"{"tabs":[{"name":"f","tabs":[{"name":""}]}]}"#, "\"name\" must not be empty"),
             (r#"{"navigationKey":"hyper+q"}"#, "invalid navigationKey"),
+            (r#"{"selectKey":"v"}"#, "invalid selectKey"),
+            (r#"{"selectKey":"ctrl+space"}"#, "both"),
             (r#"{"icons":"maybe"}"#, "invalid icons"),
             (r#"{"layout":"middle"}"#, "invalid layout"),
             (r#"{"sidebarVisible":"yes"}"#, "invalid type"),
@@ -539,6 +557,7 @@ mod tests {
             let again = parse(&json).unwrap();
             assert_eq!(again.entries, c.entries, "{json}");
             assert_eq!(again.navigation_key, c.navigation_key);
+            assert_eq!(again.select_key, c.select_key);
             assert_eq!(again.icons, Icons::Off);
             assert_eq!(again.layout, Layout::Bottom);
             assert!(!again.sidebar_visible);

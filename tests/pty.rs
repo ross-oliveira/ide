@@ -669,8 +669,9 @@ fn edit_form_changes_names_commands_and_settings() {
     type_text(&mut app, "ctrl+g");
     app.handle(enter());
     assert_eq!(app.nav_key().to_string(), "Ctrl+G", "applies immediately");
-    // Layout cycles, the tab list toggles; icons cycle off -> auto -> on.
-    for e in [ch('j'), enter(), ch('j'), enter(), ch('j'), enter(), enter()] {
+    // Past the select key, layout cycles, the tab list toggles; icons cycle
+    // off -> auto -> on.
+    for e in [ch('j'), ch('j'), enter(), ch('j'), enter(), ch('j'), enter(), enter()] {
         app.handle(e);
     }
     assert_eq!(app.layout(), ide::config::Layout::Right);
@@ -873,7 +874,7 @@ fn bar_layout_shows_one_config() {
 
     // The main config's (k: back to main) Layout field cycles bottom -> top -> left, where j
     // moves down the sidebar.
-    for e in [toggle(), ch('k'), ch('c'), ch('j'), ch('j'), enter()] {
+    for e in [toggle(), ch('k'), ch('c'), ch('j'), ch('j'), ch('j'), enter()] {
         app.handle(e);
     }
     assert_eq!(app.layout(), ide::config::Layout::Top);
@@ -883,5 +884,75 @@ fn bar_layout_shows_one_config() {
     let before = selected(&app);
     app.handle(ch('j'));
     assert_eq!(selected(&app), before + 1);
+    app.shutdown();
+}
+
+fn select_key() -> Event {
+    key(KeyCode::Char(' '), KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// Feeds the app's events until the active session's screen shows `text`.
+fn wait_for(app: &mut App, rx: &Receiver<Event>, done: impl Fn(&str) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done(&contents(app.active_session())) && Instant::now() < deadline {
+        if let Ok(e) = rx.recv_timeout(Duration::from_millis(50)) {
+            app.handle(e);
+        }
+    }
+    assert!(done(&contents(app.active_session())), "{:?}", contents(app.active_session()));
+}
+
+#[test]
+fn select_mode_copies_from_a_frozen_screen_and_pastes() {
+    let (mut app, rx) = app(r#"{"name":"a","command":"printf 'hello world\\nsecond line'; cat"}"#);
+    wait_for(&mut app, &rx, |s| s.contains("second line"));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    let mut screen = |app: &App| {
+        terminal.draw(|frame| ide::ui::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..24).map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>()
+    };
+    assert!(screen(&app)[23].contains("Ctrl+Alt+Space: select text"), "the tip is shown");
+
+    app.handle(select_key());
+    assert!(matches!(app.mode, Mode::Select { .. }), "{:?}", app.mode);
+    assert!(screen(&app)[23].starts_with(" SELECT "));
+    // Output while selecting is not shown.
+    app.active_session().write(b"late\r".to_vec());
+    wait_for(&mut app, &rx, |s| s.contains("late"));
+    assert!(!screen(&app).join("\n").contains("late"), "the screen is frozen");
+
+    // From the cursor (after "second line"): up, back a word, copy it.
+    for c in "kbyiw".chars() {
+        app.handle(ch(c));
+    }
+    assert_eq!(app.register.as_deref(), Some("world"));
+    assert_eq!(app.copied.take().as_deref(), Some("world"), "queued for the system clipboard");
+    assert!(screen(&app)[23].contains("Copied 5 characters"));
+    // A selection shows reversed.
+    app.handle(ch('v'));
+    app.handle(ch('e'));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| ide::ui::draw(frame, &app)).unwrap();
+    let reversed = |x: u16| terminal.backend().buffer()[(x, 0)].modifier.contains(ratatui::style::Modifier::REVERSED);
+    let x = ide::ui::SIDEBAR_WIDTH + 6;
+    assert!(reversed(x) && reversed(x + 4) && !reversed(x + 5) && !reversed(x - 1));
+    app.handle(esc());
+
+    // p pastes into the terminal and goes back to it.
+    app.handle(ch('p'));
+    assert_eq!(app.mode, Mode::Terminal);
+    wait_for(&mut app, &rx, |s| s.matches("world").count() >= 2);
+
+    // The key works from Navigation mode too, and goes back to it; the
+    // navigation key leaves select mode and does what it does.
+    app.handle(toggle());
+    app.handle(select_key());
+    assert!(matches!(app.mode, Mode::Select { .. }));
+    app.handle(select_key());
+    assert!(matches!(app.mode, Mode::Navigation { .. }), "{:?}", app.mode);
+    app.handle(select_key());
+    app.handle(toggle());
+    assert_eq!(app.mode, Mode::Terminal);
     app.shutdown();
 }

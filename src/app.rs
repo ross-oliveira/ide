@@ -2,6 +2,7 @@
 
 use crate::config::{self, Config, Entry, Icons, Layout, Source, Tab};
 use crate::input::{self, KeyBinding};
+use crate::select::{self, Select};
 use crate::session::{self, Session, Status};
 use crate::ui;
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -43,6 +44,23 @@ pub enum Mode {
         input: Option<String>,
         error: Option<String>,
     },
+    /// A frozen copy of the screen to select and copy text from, entered
+    /// from any mode with the select key; `previous` is the mode to go back
+    /// to.
+    Select {
+        previous: Box<Mode>,
+        select: Box<Select>,
+    },
+}
+
+impl Mode {
+    /// The mode select mode was started from, or this one.
+    pub fn underlying(&self) -> &Mode {
+        match self {
+            Mode::Select { previous, .. } => previous.underlying(),
+            mode => mode,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,7 +202,7 @@ pub fn navigate(mode: &mut Mode, key: &KeyEvent, nav_key: &KeyBinding, rows: &[N
             return Action::None;
         }
         Mode::Prompt { .. } => return prompt_key(mode, key),
-        Mode::Edit { .. } => return Action::None,
+        Mode::Edit { .. } | Mode::Select { .. } => return Action::None,
         Mode::Navigation { selected, confirm } => (*selected, confirm),
     };
 
@@ -371,6 +389,7 @@ pub struct ConfigHeader {
     /// The file it is loaded from and saved to, relative to the project.
     pub file: String,
     pub navigation_key: KeyBinding,
+    pub select_key: KeyBinding,
     pub sidebar_visible: bool,
     pub icons: Icons,
     pub layout: Layout,
@@ -444,6 +463,7 @@ pub enum FieldId {
     ConfigName,
     Override,
     NavKey,
+    SelectKey,
     Sidebar,
     Icons,
     Layout,
@@ -452,7 +472,15 @@ pub enum FieldId {
 impl FieldId {
     /// Text fields are typed in; the others toggle or cycle on Enter.
     pub fn is_text(self) -> bool {
-        matches!(self, FieldId::Name | FieldId::Command | FieldId::Cwd | FieldId::ConfigName | FieldId::NavKey)
+        matches!(
+            self,
+            FieldId::Name
+                | FieldId::Command
+                | FieldId::Cwd
+                | FieldId::ConfigName
+                | FieldId::NavKey
+                | FieldId::SelectKey
+        )
     }
 }
 
@@ -571,7 +599,13 @@ pub struct App {
     pub clipboard: Option<Clipboard>,
     pub quit: bool,
     pub dirty: bool,
+    /// The text last copied in select mode, which `p` pastes.
+    pub register: Option<String>,
+    /// Copied text still to be put on the system clipboard by the main loop.
+    pub copied: Option<String>,
     root: PathBuf,
+    /// The host terminal's area, as last drawn.
+    host: Rect,
     /// Rows x columns of the content area, used for new and resized sessions.
     content_size: (u16, u16),
     events: SyncSender<Event>,
@@ -631,7 +665,10 @@ impl App {
             clipboard: None,
             quit: false,
             dirty: true,
+            register: None,
+            copied: None,
             root,
+            host: area,
             content_size: ui::pty_size(ui::layout(area, sidebar_visible, layout).content),
             events,
             next_id: 0,
@@ -663,6 +700,7 @@ impl App {
             id: self.next_id,
             file,
             navigation_key: config.navigation_key,
+            select_key: config.select_key,
             sidebar_visible: config.sidebar_visible,
             icons: config.icons,
             layout: config.layout,
@@ -687,6 +725,10 @@ impl App {
 
     pub fn nav_key(&self) -> KeyBinding {
         self.main_config().navigation_key
+    }
+
+    pub fn select_key(&self) -> KeyBinding {
+        self.main_config().select_key
     }
 
     pub fn sidebar_visible(&self) -> bool {
@@ -912,6 +954,7 @@ impl App {
             .collect();
         Config {
             navigation_key: header.navigation_key,
+            select_key: header.select_key,
             sidebar_visible: header.sidebar_visible,
             icons: header.icons,
             layout: header.layout,
@@ -955,6 +998,7 @@ impl App {
     /// Resizes the active session to the content area of a host terminal of
     /// the given size. Hidden sessions are resized when they are activated.
     pub fn sync_size(&mut self, area: Rect) {
+        self.host = area;
         self.content_size = ui::pty_size(self.areas(area).content);
         let ((rows, cols), active) = (self.content_size, self.active);
         if let Some(s) = self.sessions_mut().find(|s| s.id == active) {
@@ -972,12 +1016,19 @@ impl App {
                     session.write(input::encode_paste(&text, session.parser.screen().bracketed_paste()));
                 }
             }
-            Event::Term(TermEvent::Resize(..)) => self.dirty = true,
+            Event::Term(TermEvent::Resize(..)) => {
+                // The frozen screen no longer fits.
+                if let Mode::Select { previous, .. } = &self.mode {
+                    self.mode = (**previous).clone();
+                }
+                self.dirty = true;
+            }
             Event::Term(_) => {}
             Event::Output { id, generation, bytes } => {
+                let frozen = matches!(self.mode, Mode::Select { .. });
                 if let Some(s) = self.find(id, generation) {
                     s.process_output(&bytes);
-                    self.dirty |= id == self.active;
+                    self.dirty |= id == self.active && !frozen;
                 }
             }
             Event::Eof { id, generation } => {
@@ -1003,6 +1054,15 @@ impl App {
 
     fn handle_key(&mut self, key: &KeyEvent) {
         self.dirty |= self.message.take().is_some();
+        if let Mode::Select { .. } = self.mode {
+            self.dirty = true;
+            if !self.select_key_press(key) {
+                return;
+            }
+        } else if self.select_key().matches(key) {
+            self.start_select();
+            return;
+        }
         if matches!(self.mode, Mode::Edit { .. }) {
             self.dirty = true;
             self.edit_key(key);
@@ -1071,7 +1131,7 @@ impl App {
             }
             Action::NewFolder(name) => {
                 let i = self.new_folder(name, self.selected_config());
-                self.select_key(self.items[i].key());
+                self.select_item(self.items[i].key());
             }
             Action::NewConfig(name) => self.new_config(&name),
             Action::Close(r) => {
@@ -1137,7 +1197,64 @@ impl App {
         self.start_active();
     }
 
-    fn select_key(&mut self, key: Key) {
+    /// Freezes the screen as it is now and enters select mode, with the
+    /// cursor where the active terminal's is.
+    fn start_select(&mut self) {
+        use ratatui::backend::TestBackend;
+        let area = self.host;
+        let Ok(mut terminal) = ratatui::Terminal::new(TestBackend::new(area.width, area.height));
+        let Ok(frame) = terminal.draw(|frame| ui::draw(frame, self));
+        let snapshot = frame.buffer.clone();
+        let l = self.areas(area);
+        let screen = self.active_session().parser.screen();
+        // Lines of the terminal that wrap are copied as one, if the content
+        // area spans the whole width so its rows are the screen's.
+        let full_width = l.content.x == area.x && l.content.width == area.width;
+        let rows = (area.y..area.y + area.height)
+            .filter(|&y| l.status.height == 0 || y != l.status.y)
+            .map(|y| {
+                let row = y.wrapping_sub(l.content.y);
+                (y - area.y, full_width && row < l.content.height && screen.row_wrapped(row))
+            })
+            .collect();
+        let (row, col) = screen.cursor_position();
+        let cursor = (l.content.x + col.min(l.content.width.saturating_sub(1)) - area.x, l.content.y + row - area.y);
+        if let Some(select) = Select::new(snapshot, rows, cursor) {
+            let previous = Box::new(std::mem::replace(&mut self.mode, Mode::Terminal));
+            self.mode = Mode::Select { previous, select: Box::new(select) };
+            self.dirty = true;
+        }
+    }
+
+    /// Handles a key in select mode. Returns true when the key leaves it
+    /// and is to be handled by the mode it goes back to (the navigation key).
+    fn select_key_press(&mut self, key: &KeyEvent) -> bool {
+        let leave = self.select_key().matches(key);
+        let pass_on = !leave && self.nav_key().matches(key);
+        let Mode::Select { previous, select } = &mut self.mode else { return false };
+        let outcome = if leave || pass_on { select::Outcome::Exit } else { select.key(key) };
+        match outcome {
+            select::Outcome::None => {}
+            select::Outcome::Exit => self.mode = (**previous).clone(),
+            select::Outcome::Copy(text) => {
+                self.register = Some(text.clone());
+                self.copied = Some(text);
+            }
+            select::Outcome::Paste(text) => {
+                let Some(text) = text.or_else(|| self.register.clone()) else {
+                    select.message = Some("Nothing copied yet: select with v, V or Ctrl+V and copy with y".into());
+                    return false;
+                };
+                self.register = Some(text.clone());
+                self.mode = Mode::Terminal;
+                let session = self.active_session();
+                session.write(input::encode_paste(&text, session.parser.screen().bracketed_paste()));
+            }
+        }
+        pass_on
+    }
+
+    fn select_item(&mut self, key: Key) {
         let rows = self.rows();
         if let Some(selected) = rows.iter().position(|&r| self.row_key(r) == Some(key)) {
             self.mode = Mode::Navigation { selected, confirm: None };
@@ -1154,7 +1271,7 @@ impl App {
         let header = self.header(file.clone(), &Config::default());
         let key = header.key();
         self.items.push(header);
-        self.select_key(key);
+        self.select_item(key);
         self.message = Some(format!("Added {file}: n adds a terminal, f a folder, d/p move into it, s saves it"));
     }
 
@@ -1209,6 +1326,7 @@ impl App {
                     fields.push(field(FieldId::ConfigName, "Name", c.title().into(), c.title().into()));
                 }
                 let key = config::key_text(&c.navigation_key);
+                let select_key = config::key_text(&c.select_key);
                 let icons = match c.icons {
                     Icons::Auto => "auto",
                     Icons::On => "on",
@@ -1217,6 +1335,7 @@ impl App {
                 fields.extend([
                     field(FieldId::Override, "Override", yes_no(c.overrides), String::new()),
                     field(FieldId::NavKey, "Navigation key", key.clone(), key),
+                    field(FieldId::SelectKey, "Select key", select_key.clone(), select_key),
                     field(FieldId::Layout, "Layout", c.layout.name().into(), String::new()),
                     field(
                         FieldId::Sidebar,
@@ -1400,7 +1519,18 @@ impl App {
                     self.message = Some("Takes effect the next time ide starts, once saved (s)".into());
                 }
                 FieldId::NavKey => {
-                    c.navigation_key = KeyBinding::parse(text).ok_or("examples: ctrl+g, alt+n, f12")?;
+                    let key = KeyBinding::parse(text).ok_or("examples: ctrl+g, alt+n, f12")?;
+                    if key == c.select_key {
+                        return Err("that is the select key".into());
+                    }
+                    c.navigation_key = key;
+                }
+                FieldId::SelectKey => {
+                    let key = KeyBinding::parse(text).ok_or("examples: ctrl+alt+space, alt+v, f11")?;
+                    if key == c.navigation_key {
+                        return Err("that is the navigation key".into());
+                    }
+                    c.select_key = key;
                 }
                 FieldId::Sidebar => c.sidebar_visible = !c.sidebar_visible,
                 FieldId::Layout => c.layout = c.layout.next(),
@@ -1429,9 +1559,9 @@ impl App {
     }
 
     pub fn selected_row(&self) -> usize {
-        match self.mode {
+        match *self.mode.underlying() {
             Mode::Navigation { selected, .. } | Mode::Prompt { selected, .. } | Mode::Edit { selected, .. } => selected,
-            Mode::Terminal => 0,
+            Mode::Terminal | Mode::Select { .. } => 0,
         }
     }
 
@@ -1512,7 +1642,7 @@ impl App {
         };
         let key = item.key();
         self.insert(dest, item);
-        self.select_key(key);
+        self.select_item(key);
     }
 
     /// Removes a session or folder from the list without stopping it.
@@ -1622,6 +1752,14 @@ impl App {
         use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
         let mut cursor_style = vt100::CursorStyle::Default;
         while !self.quit {
+            if let Some(text) = self.copied.take()
+                && let Some(osc) = crate::clipboard::copy(&text)
+            {
+                // No clipboard command: ask the host terminal.
+                use std::io::Write;
+                terminal.backend_mut().write_all(&osc)?;
+                terminal.backend_mut().flush()?;
+            }
             // Don't draw while the active child is in the middle of a
             // synchronized frame.
             let now = Instant::now();
@@ -1631,7 +1769,10 @@ impl App {
                 self.sync_size(Rect::new(0, 0, size.width, size.height));
                 crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
                 terminal.draw(|frame| ui::draw(frame, self))?;
-                let style = self.active_session().parser.screen().cursor_style();
+                let style = match self.mode {
+                    Mode::Select { .. } => vt100::CursorStyle::SteadyBlock,
+                    _ => self.active_session().parser.screen().cursor_style(),
+                };
                 if style != cursor_style {
                     cursor_style = style;
                     crossterm::queue!(terminal.backend_mut(), ui::cursor_style(style))?;
@@ -1692,7 +1833,7 @@ mod tests {
             Mode::Navigation { selected, .. } | Mode::Prompt { selected, .. } | Mode::Edit { selected, .. } => {
                 *selected
             }
-            Mode::Terminal => panic!("not navigating"),
+            Mode::Terminal | Mode::Select { .. } => panic!("not navigating"),
         }
     }
     fn nav_mode(selected: usize) -> Mode {

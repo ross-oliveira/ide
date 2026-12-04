@@ -2,6 +2,7 @@
 
 use crate::app::{App, Clipboard, Confirm, Item, Mode, Prompt, Row, RowKind};
 use crate::config;
+use crate::select::Select;
 use crate::session::Status;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -70,6 +71,10 @@ pub fn pty_size(content: Rect) -> (u16, u16) {
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
+    if let Mode::Select { select, .. } = &app.mode {
+        draw_select(frame, app, select);
+        return;
+    }
     let area = frame.area();
     let l = app.areas(area);
     let screen = app.active_session().parser.screen();
@@ -131,6 +136,42 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let (row, col) = screen.cursor_position();
     if app.mode == Mode::Terminal && !screen.hide_cursor() && row < l.content.height && col < l.content.width {
         frame.set_cursor_position((l.content.x + col, l.content.y + row));
+    }
+}
+
+/// Select mode: the frozen screen with the selection shown reversed, and
+/// the status line.
+fn draw_select(frame: &mut Frame, app: &App, select: &Select) {
+    let area = frame.area();
+    let l = app.areas(area);
+    let shot = &select.snapshot;
+    let (width, height) = (area.width.min(shot.area.width), area.height.min(shot.area.height));
+    let buf = frame.buffer_mut();
+    for y in 0..height {
+        for x in 0..width {
+            buf[(area.x + x, area.y + y)] = shot[(shot.area.x + x, shot.area.y + y)].clone();
+        }
+    }
+    for (line, &y) in select.rows.iter().enumerate() {
+        let Some(range) = select.highlight(line).filter(|_| y < height) else { continue };
+        for x in range.start..range.end.min(width) {
+            buf[(area.x + x, area.y + y)].modifier.toggle(Modifier::REVERSED);
+        }
+    }
+    if l.status.height > 0 {
+        frame.render_widget(Clear, l.status);
+        frame.render_widget(Paragraph::new(status_line(app)), l.status);
+    }
+    if let Some((_, text)) = &select.prompt {
+        let col = display_width(select.mode_name()) + 2 + display_width(text);
+        if l.status.height > 0 && col < usize::from(l.status.width) {
+            frame.set_cursor_position((l.status.x + col as u16, l.status.y));
+        }
+        return;
+    }
+    let (x, y) = select.cursor_xy();
+    if x < width && y < height {
+        frame.set_cursor_position((area.x + x, area.y + y));
     }
 }
 
@@ -326,16 +367,18 @@ fn rule_text(app: &App) -> String {
         return message.clone();
     }
     let key = app.nav_key().to_string();
+    let select = app.select_key();
     match &app.mode {
         Mode::Terminal => match &app.active_session().status {
             Status::Exited(why) | Status::Failed(why) => {
                 format!("{} stopped: {why} · {key} r: restart", app.active_session().tab.name)
             }
-            _ => format!("ide · {} · {key}: navigate", app.project),
+            _ => format!("ide · {} · {key}: navigate · {select}: select text", app.project),
         },
-        _ => "h/l: move  j/k: config  Enter/1-9: open  n: new terminal  f: new folder  c: config  s: save  b: hide  \
-              q: quit"
-            .into(),
+        _ => format!(
+            "h/l: move  j/k: config  Enter/1-9: open  n: new terminal  f: new folder  c: config  s: save  b: hide  \
+             {select}: select text  q: quit"
+        ),
     }
 }
 
@@ -779,6 +822,7 @@ fn status_line(app: &App) -> Line<'_> {
         Span::styled(text, Style::new().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD))
     };
     let key = app.nav_key().to_string();
+    let select_key = app.select_key();
     let session = app.active_session();
     match &app.mode {
         Mode::Terminal => {
@@ -790,7 +834,7 @@ fn status_line(app: &App) -> Line<'_> {
             };
             Line::from(vec![
                 badge(" TERMINAL ", Color::Blue),
-                Span::raw(format!(" {} · {key}: navigate{state}", session.tab.name)),
+                Span::raw(format!(" {} · {key}: navigate · {select_key}: select text{state}", session.tab.name)),
             ])
         }
         Mode::Prompt { prompt, text, error, .. } => {
@@ -837,6 +881,7 @@ fn status_line(app: &App) -> Line<'_> {
             };
             Line::from(vec![badge(" CONFIRM ", Color::Red), Span::raw(format!(" {question} y: yes  n/Esc: no"))])
         }
+        Mode::Select { select, .. } => select_status(app, select, badge(select.mode_name(), Color::Green)),
         Mode::Navigation { .. } => Line::from(vec![
             badge(" NAVIGATE ", Color::Yellow),
             match &app.message {
@@ -849,12 +894,34 @@ fn status_line(app: &App) -> Line<'_> {
                     };
                     Span::raw(format!(
                         " {moves}  n: new terminal  f: new folder  s: save  c: config  b: tab list  \
-                         q: quit  Esc: back"
+                         {select_key}: select text  q: quit  Esc: back"
                     ))
                 }
             },
         ]),
     }
+}
+
+/// The status line of select mode: the search being typed, a message, or
+/// the keys.
+fn select_status<'a>(app: &App, select: &Select, badge: Span<'a>) -> Line<'a> {
+    if let Some((forward, text)) = &select.prompt {
+        return Line::from(vec![badge, Span::raw(format!(" {}{text}", if *forward { '/' } else { '?' }))]);
+    }
+    let pending = select.pending_keys();
+    let text = match (&app.message, &select.message) {
+        (Some(message), _) | (None, Some(message)) => message.clone(),
+        _ if !pending.is_empty() => pending,
+        _ if select.visual.is_some() => "move to extend  y: copy  p: copy and paste into the terminal  \
+                                         o: other end  iw/i\"/i(…: select word, quotes, brackets  Esc: cancel"
+            .into(),
+        _ => format!(
+            "h/j/k/l w/b/e 0/$ gg/G f/t: move  v/V/Ctrl+V: select  yy: copy line  p: paste into the terminal  \
+             /: search  Esc/{}: back",
+            app.select_key()
+        ),
+    };
+    Line::from(vec![badge, Span::raw(format!(" {text}"))])
 }
 
 fn display_width(s: &str) -> usize {

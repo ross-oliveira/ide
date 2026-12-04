@@ -23,6 +23,10 @@ a project directory and it opens the terminal sessions listed in `ide.json`
 a sidebar, see [Layouts](#layouts)). Every
 session is a real interactive terminal and keeps running while hidden.
 
+`ide` has three modes: **Terminal** (keys go to the active session),
+**Navigation** (manage tabs, folders and configs) and **Select** (freeze the
+screen and copy from it with Vim's keys). See [Keys](#keys).
+
 It is a plain TUI: it works in any terminal, over SSH and on headless Linux
 and macOS. There is no daemon, mouse support, splits or detach/reattach.
 
@@ -108,6 +112,7 @@ See [`examples/ide.json`](examples/ide.json):
 | `tabs` | one shell | Ordered list of tabs and folders. A tab has a non-empty `name`, an optional `command` (omitted: an interactive shell), an optional `cwd`, relative to the project directory, and `lazy` (default `false`): a lazy tab's command only starts when the tab is first opened. |
 | folder | | An entry with `tabs` is a folder: a non-empty `name`, its own `tabs` (folders do not nest) and `collapsed` (default `false`). Folders take no `command`, `cwd` or `lazy`. |
 | `navigationKey` | `ctrl+space` | Key that toggles Navigation mode: `ctrl+`/`alt+`/`shift+` plus a character, `space` or `f1`–`f12`. A bare printable key is rejected. |
+| `selectKey` | `ctrl+alt+space` | Key that starts (and ends) [Select mode](#select-mode) from any mode, written like `navigationKey`. It must differ from it. |
 | `layout` | `bottom` | Where the tabs are listed: `bottom` or `top` (a one-line bar showing one config at a time), `left` or `right` (a sidebar). See [Layouts](#layouts). |
 | `sidebarVisible` | `true` | Whether the tab list (sidebar or bar) is shown at startup. |
 | `icons` | `auto` | Nerd Font folder and terminal icons in the sidebar: `on`, `off`, or `auto`, which shows them in terminals that bundle the Nerd Font symbols (kitty, WezTerm, Ghostty). Use `on` if your terminal font is a Nerd Font. |
@@ -148,8 +153,16 @@ project file.
 
 ## Keys
 
+`ide` has three modes:
+
+| Mode | Enter with | What it is for |
+| --- | --- | --- |
+| **Terminal** | (start), `Esc` or the navigation key from Navigation mode | Using the active session: every key goes to it |
+| **Navigation** | navigation key (default Ctrl+Space) | Switching, adding, moving, closing and configuring tabs, folders and configs |
+| **Select** | select key (default Ctrl+Alt+Space), from any mode | Selecting and copying text anywhere on the screen, the way you would in Neovim |
+
 `ide` starts in **Terminal mode**: every key goes to the active session except
-the navigation key. Ctrl+C, Ctrl+D, Esc, arrows, Alt combinations and Vim keys
+the navigation and select keys. Ctrl+C, Ctrl+D, Esc, arrows, Alt combinations and Vim keys
 all reach the program unchanged. Pasted text always goes to the program and
 never triggers navigation.
 
@@ -186,14 +199,14 @@ Below that it lists the keys that act on that row (`e`, `r`, `x`, `d`/`y`,
 settings, then its buttons. `j`/`k` choose a setting or button, Enter (or
 Space) changes the setting or presses the button, Esc goes back. Each button
 also has a key, shown in brackets, such as `x` for Close. Text
-settings (names, command, directory, navigation key) are typed in: Enter
+settings (names, command, directory, navigation and select keys) are typed in: Enter
 applies, Esc cancels. The rest toggle or cycle.
 
 | Window | Settings | Buttons |
 | --- | --- | --- |
 | Session | Name, Command (empty: an interactive shell), Directory (relative to the project; `.` is the project), Lazy | `r` Restart, `x` Close |
 | Folder | Name | `n` New terminal in it, `x` Close |
-| Config | Name (not for `ide.json`; renaming `local` to `mine` saves to `ide.mine.json`, the old file stays), Override, Navigation key, Layout, Tab list, Icons | `s` Save (as `s` while navigating), `a` Save as…, `N` New config, `x` Close (not the main config) |
+| Config | Name (not for `ide.json`; renaming `local` to `mine` saves to `ide.mine.json`, the old file stays), Override, Navigation key, Select key, Layout, Tab list, Icons | `s` Save (as `s` while navigating), `a` Save as…, `N` New config, `x` Close (not the main config) |
 
 A button closes the window and does its job, asking first where `x` or `r`
 would. New config asks for the name of `ide.<name>.json` and adds it at the
@@ -201,7 +214,7 @@ end. The config window is for its settings; its terminals and folders are
 changed in the list (`n`, `f`, `x`, `d`/`p`, `e`).
 
 A new command or directory applies when the session next starts (`r`).
-Navigation key, layout, tab list and icon changes to the main config apply at once;
+Key, layout, tab list and icon changes to the main config apply at once;
 `override` applies the next time `ide` starts. Nothing is written until you
 save.
 
@@ -237,6 +250,49 @@ Sidebar glyphs: `>` active session (on a collapsed folder: it is inside),
 `─ name ─` start of a config, `▾`/`▸` expanded/collapsed folder (with icons: an open/closed folder icon), `◌` lazy, not started yet, `●` running, `○` exited, `✗` failed to
 start. The status line shows the mode, shortcuts and why a session stopped.
 
+### Select mode
+
+Select mode replicates the selection features of Neovim's normal and visual
+modes: its motions, counts, search, visual character, line and block
+selection, text objects, yank and put, with the whole screen as the buffer.
+Editing commands are left out, since the screen is read-only.
+
+The select key (default Ctrl+Alt+Space) works in every mode. It freezes the
+whole screen as it is, and you move around it and copy from it with the same
+keys as in Neovim. Sessions keep
+running behind it; the screen updates again when you leave. The status line
+shows `SELECT` (`VISUAL`, `V-LINE` or `V-BLOCK` while selecting) and the
+keys. The cursor starts where the active terminal's cursor is.
+
+| Key | Action |
+| --- | --- |
+| `h` `j` `k` `l`, arrows | Move (counts work: `5j`) |
+| `w` `b` `e` `ge`, `W` `B` `E` `gE` | Words and WORDs, across lines |
+| `0` `^` `$` `g_` | Start, first non-blank, end of the line |
+| `f` `t` `F` `T` + character, `;` `,` | Find in the line, repeat |
+| `gg` `G` (`5G`), `H` `M` `L`, `{` `}`, Ctrl+D / Ctrl+U | Lines, top / middle / bottom of the screen, paragraphs, half a screen |
+| `/` `?` + text + Enter, `n` `N`, `*` `#` | Search (lowercase: any case), next / previous, the word under the cursor |
+| `v` / `V` / Ctrl+V | Select characters / lines / a block (Neovim's visual block: only the marked columns, so text inside one window of a TUI copies without its neighbours); the same key again stops; `o` (`O` in a block) jumps to the other end; `gv` selects the last selection again |
+| `iw` `aw` `iW` `aW` `i"` `a'` `` i` `` `i(` `a[` `i{` `a<` … | While selecting: select a word, quotes or brackets |
+| `y` | Copy the selection (`Y`: its whole lines) |
+| `yy` / `Y`, `y` + motion or object | Copy lines (`3yy`), or as far as the motion goes: `yw`, `y$`, `yiw`, `yi(`, `yf)` |
+| `p` / `P` | Paste into the active terminal and go back to Terminal mode: the selection if there is one, otherwise the last copied text |
+| `Esc`, `q`, select key | Back to the mode you came from (`Esc` first stops a selection or a pending `y`) |
+| navigation key | Leave and do what it does there |
+
+Copied text goes to the system clipboard with `pbcopy` (macOS), `wl-copy`,
+`xclip` or `xsel` (Linux). Without one of these, or over SSH, `ide` asks the
+host terminal to set it with OSC 52, which most terminals support (some, like
+tmux, need it enabled). Blanks after the end of each line are left out, and a
+long line that the terminal wrapped is copied as one line when the terminal
+spans the whole width (a `top` or `bottom` bar, or a hidden sidebar).
+
+**Ctrl+Alt+Space caveats:** the terminal must send Alt (Option) as a modifier
+(in macOS Terminal: Use Option as Meta key; in iTerm2: Option as Esc+), and
+macOS may use Ctrl+Option+Space to switch input sources (System Settings →
+Keyboard → Keyboard Shortcuts → Input Sources). If it does not get through,
+set, for example, `"selectKey": "alt+v"` or `"f11"`.
+
 ### Layouts
 
 `layout` (or the Layout setting in the main config's window, `c`) puts the tab list in a bar along the `bottom` (the default) or `top`, or in a
@@ -244,7 +300,7 @@ sidebar on the `left` or `right`:
 
 ```
  ⋮ (the active session)
-─ ‹ main ✗ ─ ide · my-project · Ctrl+Space: navigate ─────────── zz › ─
+─ ‹ main ✗ ─ ide · my-project · Ctrl+Space: navigate · Ctrl+Alt+Space: select text ── zz › ─
  TERMINAL  local: 1 Notes ●  2 ▾ Web [ 3 Dev ●  4 Shell ● ]
 ```
 
@@ -371,6 +427,8 @@ src/
   app.rs      app state (configs, folders, sessions), navigation state machine, edit form, session lifecycle, main loop
   session.rs  PTY spawning, reader/writer threads, query replies, process-group shutdown
   input.rs    navigation key bindings and key/paste encoding
+  select.rs   select mode: the frozen screen as text, Vim motions, text objects, visual selections, search
+  clipboard.rs  copying to the system clipboard (pbcopy, wl-copy, xclip, xsel, or OSC 52)
   ui.rs       layout, terminal rendering, sidebar and bar, info/edit panel, override picker and status line
 ```
 

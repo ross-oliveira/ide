@@ -11,6 +11,8 @@ pub struct Config {
     pub navigation_key: KeyBinding,
     /// The key that starts Select mode, from any mode.
     pub select_key: KeyBinding,
+    /// The key that starts Click mode, from any mode.
+    pub click_key: KeyBinding,
     pub sidebar_visible: bool,
     pub icons: Icons,
     /// Where the list of tabs is drawn.
@@ -26,6 +28,7 @@ impl Default for Config {
         Config {
             navigation_key: KeyBinding::parse(DEFAULT_KEY).expect("valid default key"),
             select_key: KeyBinding::parse(DEFAULT_SELECT_KEY).expect("valid default key"),
+            click_key: KeyBinding::parse(DEFAULT_CLICK_KEY).expect("valid default key"),
             sidebar_visible: true,
             icons: Icons::Auto,
             layout: Layout::Bottom,
@@ -37,6 +40,7 @@ impl Default for Config {
 
 const DEFAULT_KEY: &str = "ctrl+space";
 const DEFAULT_SELECT_KEY: &str = "ctrl+alt+space";
+const DEFAULT_CLICK_KEY: &str = "alt+o";
 
 /// A configuration together with the file it comes from (relative to the
 /// project directory) and is saved to.
@@ -142,6 +146,8 @@ struct RawConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     select_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    click_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     sidebar_visible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     icons: Option<String>,
@@ -226,8 +232,14 @@ impl Config {
         let select_key = KeyBinding::parse(key_text).ok_or_else(|| {
             format!("invalid selectKey {key_text:?} (examples: \"ctrl+alt+space\", \"ctrl+s\", \"alt+v\", \"f11\")")
         })?;
-        if select_key == navigation_key {
-            return Err(format!("selectKey and navigationKey are both {key_text:?}"));
+        let key_text = raw.click_key.as_deref().unwrap_or(DEFAULT_CLICK_KEY);
+        let click_key = KeyBinding::parse(key_text)
+            .ok_or_else(|| format!("invalid clickKey {key_text:?} (examples: \"alt+o\", \"ctrl+alt+o\", \"f10\")"))?;
+        let keys = [("navigationKey", navigation_key), ("selectKey", select_key), ("clickKey", click_key)];
+        for (i, (a, key)) in keys.iter().enumerate() {
+            if let Some((b, _)) = keys[i + 1..].iter().find(|(_, k)| k == key) {
+                return Err(format!("{a} and {b} are both {:?}", self::key_text(key)));
+            }
         }
         let icons = match raw.icons.as_deref() {
             None | Some("auto") => Icons::Auto,
@@ -275,6 +287,7 @@ impl Config {
         Ok(Config {
             navigation_key,
             select_key,
+            click_key,
             sidebar_visible: raw.sidebar_visible.unwrap_or(true),
             icons,
             layout,
@@ -301,6 +314,7 @@ impl Config {
         let raw = RawConfig {
             navigation_key: Some(key_text(&self.navigation_key)).filter(|k| k != DEFAULT_KEY),
             select_key: Some(key_text(&self.select_key)).filter(|k| k != DEFAULT_SELECT_KEY),
+            click_key: Some(key_text(&self.click_key)).filter(|k| k != DEFAULT_CLICK_KEY),
             sidebar_visible: (!self.sidebar_visible).then_some(false),
             overrides: self.overrides.then_some(true),
             icons: match self.icons {
@@ -463,6 +477,7 @@ mod tests {
             assert!(c.sidebar_visible && !c.overrides);
             assert_eq!(c.navigation_key, KeyBinding::parse("ctrl+space").unwrap());
             assert_eq!(c.select_key, KeyBinding::parse("ctrl+alt+space").unwrap());
+            assert_eq!(c.click_key, KeyBinding::parse("alt+o").unwrap());
             assert!(c.entries.is_empty());
             // Defaults are left out when saving.
             assert_eq!(c.to_json(Path::new("/proj")), "{\n  \"tabs\": []\n}\n");
@@ -530,7 +545,9 @@ mod tests {
             (r#"{"tabs":[{"name":"f","tabs":[{"name":""}]}]}"#, "\"name\" must not be empty"),
             (r#"{"navigationKey":"hyper+q"}"#, "invalid navigationKey"),
             (r#"{"selectKey":"v"}"#, "invalid selectKey"),
-            (r#"{"selectKey":"ctrl+space"}"#, "both"),
+            (r#"{"selectKey":"ctrl+space"}"#, "navigationKey and selectKey"),
+            (r#"{"clickKey":"x"}"#, "invalid clickKey"),
+            (r#"{"clickKey":"ctrl+alt+space"}"#, "selectKey and clickKey are both \"ctrl+alt+space\""),
             (r#"{"icons":"maybe"}"#, "invalid icons"),
             (r#"{"layout":"middle"}"#, "invalid layout"),
             (r#"{"sidebarVisible":"yes"}"#, "invalid type"),
@@ -558,6 +575,7 @@ mod tests {
             assert_eq!(again.entries, c.entries, "{json}");
             assert_eq!(again.navigation_key, c.navigation_key);
             assert_eq!(again.select_key, c.select_key);
+            assert_eq!(again.click_key, c.click_key);
             assert_eq!(again.icons, Icons::Off);
             assert_eq!(again.layout, Layout::Bottom);
             assert!(!again.sidebar_visible);

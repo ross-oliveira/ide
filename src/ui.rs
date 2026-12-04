@@ -1,6 +1,7 @@
 //! Layout and rendering.
 
 use crate::app::{App, Clipboard, Confirm, Item, Mode, Prompt, Row, RowKind};
+use crate::click::Click;
 use crate::config;
 use crate::select::Select;
 use crate::session::Status;
@@ -75,6 +76,10 @@ pub fn draw(frame: &mut Frame, app: &App) {
         draw_select(frame, app, select);
         return;
     }
+    if let Mode::Click { click, .. } = &app.mode {
+        draw_click(frame, app, click);
+        return;
+    }
     let area = frame.area();
     let l = app.areas(area);
     let screen = app.active_session().parser.screen();
@@ -145,13 +150,8 @@ fn draw_select(frame: &mut Frame, app: &App, select: &Select) {
     let area = frame.area();
     let l = app.areas(area);
     let shot = &select.snapshot;
-    let (width, height) = (area.width.min(shot.area.width), area.height.min(shot.area.height));
+    let (width, height) = draw_snapshot(frame, shot);
     let buf = frame.buffer_mut();
-    for y in 0..height {
-        for x in 0..width {
-            buf[(area.x + x, area.y + y)] = shot[(shot.area.x + x, shot.area.y + y)].clone();
-        }
-    }
     for (line, &y) in select.rows.iter().enumerate() {
         let Some(range) = select.highlight(line).filter(|_| y < height) else { continue };
         for x in range.start..range.end.min(width) {
@@ -173,6 +173,66 @@ fn draw_select(frame: &mut Frame, app: &App, select: &Select) {
     if x < width && y < height {
         frame.set_cursor_position((area.x + x, area.y + y));
     }
+}
+
+/// Draws a frozen screen; returns the size of the part that fits.
+fn draw_snapshot(frame: &mut Frame, shot: &Buffer) -> (u16, u16) {
+    let area = frame.area();
+    let (width, height) = (area.width.min(shot.area.width), area.height.min(shot.area.height));
+    let buf = frame.buffer_mut();
+    for y in 0..height {
+        for x in 0..width {
+            buf[(area.x + x, area.y + y)] = shot[(shot.area.x + x, shot.area.y + y)].clone();
+        }
+    }
+    (width, height)
+}
+
+/// Click mode: the frozen screen with its links underlined, the selected
+/// one reversed.
+fn draw_click(frame: &mut Frame, app: &App, click: &Click) {
+    let area = frame.area();
+    let l = app.areas(area);
+    let (width, height) = draw_snapshot(frame, &click.snapshot);
+    let buf = frame.buffer_mut();
+    for (i, link) in click.links.iter().enumerate() {
+        for (y, xs) in &link.cells {
+            for x in xs.start..xs.end.min(width) {
+                if *y >= height {
+                    continue;
+                }
+                let cell = &mut buf[(area.x + x, area.y + y)];
+                cell.modifier.insert(Modifier::UNDERLINED);
+                if i == click.selected {
+                    cell.modifier.toggle(Modifier::REVERSED);
+                }
+            }
+        }
+    }
+    if l.status.height > 0 {
+        frame.render_widget(Clear, l.status);
+        frame.render_widget(Paragraph::new(status_line(app)), l.status);
+    }
+}
+
+/// The status line of click mode: the selected link in full, or a message,
+/// then the keys.
+fn click_status<'a>(click: &Click, badge: Span<'a>) -> Line<'a> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut spans = vec![badge];
+    if let Some(message) = &click.message {
+        spans.push(Span::raw(format!(" {message}")));
+        spans.push(Span::styled("  Esc: back", dim));
+    } else if let Some(link) = click.links.get(click.selected) {
+        let kind = match link.kind {
+            crate::click::Kind::Hyperlink => " link",
+            _ => "",
+        };
+        spans.push(Span::raw(format!(" {}/{}{kind} ", click.selected + 1, click.links.len())));
+        spans.push(Span::styled(link.target.clone(), Style::new().fg(Color::Cyan)));
+        spans.push(Span::styled("  j/k: move  Enter: open  y: copy  Esc: back", dim));
+    }
+    Line::from(spans)
 }
 
 /// Copies the visible part of a terminal screen into the frame buffer. The
@@ -373,11 +433,12 @@ fn rule_text(app: &App) -> String {
             Status::Exited(why) | Status::Failed(why) => {
                 format!("{} stopped: {why} · {key} r: restart", app.active_session().tab.name)
             }
-            _ => format!("ide · {} · {key}: navigate · {select}: select text", app.project),
+            _ => format!("ide · {} · {key}: navigate · {select}: select · {}: links", app.project, app.click_key()),
         },
         _ => format!(
             "h/l: move  j/k: config  Enter/1-9: open  n: new terminal  f: new folder  c: config  s: save  b: hide  \
-             {select}: select text  q: quit"
+             {select}: select text  {}: open links  q: quit",
+            app.click_key()
         ),
     }
 }
@@ -834,7 +895,11 @@ fn status_line(app: &App) -> Line<'_> {
             };
             Line::from(vec![
                 badge(" TERMINAL ", Color::Blue),
-                Span::raw(format!(" {} · {key}: navigate · {select_key}: select text{state}", session.tab.name)),
+                Span::raw(format!(
+                    " {} · {key}: navigate · {select_key}: select · {}: links{state}",
+                    session.tab.name,
+                    app.click_key()
+                )),
             ])
         }
         Mode::Prompt { prompt, text, error, .. } => {
@@ -882,6 +947,7 @@ fn status_line(app: &App) -> Line<'_> {
             Line::from(vec![badge(" CONFIRM ", Color::Red), Span::raw(format!(" {question} y: yes  n/Esc: no"))])
         }
         Mode::Select { select, .. } => select_status(app, select, badge(select.mode_name(), Color::Green)),
+        Mode::Click { click, .. } => click_status(click, badge(" CLICK ", Color::Magenta)),
         Mode::Navigation { .. } => Line::from(vec![
             badge(" NAVIGATE ", Color::Yellow),
             match &app.message {
@@ -894,7 +960,8 @@ fn status_line(app: &App) -> Line<'_> {
                     };
                     Span::raw(format!(
                         " {moves}  n: new terminal  f: new folder  s: save  c: config  b: tab list  \
-                         {select_key}: select text  q: quit  Esc: back"
+                         {select_key}: select text  {}: open links  q: quit  Esc: back",
+                        app.click_key()
                     ))
                 }
             },

@@ -1,5 +1,6 @@
 //! Application state, navigation, session lifecycle and the main loop.
 
+use crate::click::{self, Click};
 use crate::config::{self, Config, Entry, Icons, Layout, Source, Tab};
 use crate::input::{self, KeyBinding};
 use crate::select::{self, Select};
@@ -51,15 +52,26 @@ pub enum Mode {
         previous: Box<Mode>,
         select: Box<Select>,
     },
+    /// The links on a frozen copy of the screen, to open; entered from any
+    /// mode with the click key.
+    Click {
+        previous: Box<Mode>,
+        click: Box<Click>,
+    },
 }
 
 impl Mode {
-    /// The mode select mode was started from, or this one.
+    /// The mode select or click mode was started from, or this one.
     pub fn underlying(&self) -> &Mode {
         match self {
-            Mode::Select { previous, .. } => previous.underlying(),
+            Mode::Select { previous, .. } | Mode::Click { previous, .. } => previous.underlying(),
             mode => mode,
         }
+    }
+
+    /// Select and click mode show a frozen copy of the screen.
+    pub fn is_frozen(&self) -> bool {
+        matches!(self, Mode::Select { .. } | Mode::Click { .. })
     }
 }
 
@@ -202,7 +214,7 @@ pub fn navigate(mode: &mut Mode, key: &KeyEvent, nav_key: &KeyBinding, rows: &[N
             return Action::None;
         }
         Mode::Prompt { .. } => return prompt_key(mode, key),
-        Mode::Edit { .. } | Mode::Select { .. } => return Action::None,
+        Mode::Edit { .. } | Mode::Select { .. } | Mode::Click { .. } => return Action::None,
         Mode::Navigation { selected, confirm } => (*selected, confirm),
     };
 
@@ -390,6 +402,7 @@ pub struct ConfigHeader {
     pub file: String,
     pub navigation_key: KeyBinding,
     pub select_key: KeyBinding,
+    pub click_key: KeyBinding,
     pub sidebar_visible: bool,
     pub icons: Icons,
     pub layout: Layout,
@@ -464,6 +477,7 @@ pub enum FieldId {
     Override,
     NavKey,
     SelectKey,
+    ClickKey,
     Sidebar,
     Icons,
     Layout,
@@ -480,6 +494,7 @@ impl FieldId {
                 | FieldId::ConfigName
                 | FieldId::NavKey
                 | FieldId::SelectKey
+                | FieldId::ClickKey
         )
     }
 }
@@ -603,6 +618,8 @@ pub struct App {
     pub register: Option<String>,
     /// Copied text still to be put on the system clipboard by the main loop.
     pub copied: Option<String>,
+    /// A link still to be opened by the main loop.
+    pub opened: Option<String>,
     root: PathBuf,
     /// The host terminal's area, as last drawn.
     host: Rect,
@@ -667,6 +684,7 @@ impl App {
             dirty: true,
             register: None,
             copied: None,
+            opened: None,
             root,
             host: area,
             content_size: ui::pty_size(ui::layout(area, sidebar_visible, layout).content),
@@ -701,6 +719,7 @@ impl App {
             file,
             navigation_key: config.navigation_key,
             select_key: config.select_key,
+            click_key: config.click_key,
             sidebar_visible: config.sidebar_visible,
             icons: config.icons,
             layout: config.layout,
@@ -729,6 +748,10 @@ impl App {
 
     pub fn select_key(&self) -> KeyBinding {
         self.main_config().select_key
+    }
+
+    pub fn click_key(&self) -> KeyBinding {
+        self.main_config().click_key
     }
 
     pub fn sidebar_visible(&self) -> bool {
@@ -955,6 +978,7 @@ impl App {
         Config {
             navigation_key: header.navigation_key,
             select_key: header.select_key,
+            click_key: header.click_key,
             sidebar_visible: header.sidebar_visible,
             icons: header.icons,
             layout: header.layout,
@@ -1018,14 +1042,14 @@ impl App {
             }
             Event::Term(TermEvent::Resize(..)) => {
                 // The frozen screen no longer fits.
-                if let Mode::Select { previous, .. } = &self.mode {
+                if let Mode::Select { previous, .. } | Mode::Click { previous, .. } = &self.mode {
                     self.mode = (**previous).clone();
                 }
                 self.dirty = true;
             }
             Event::Term(_) => {}
             Event::Output { id, generation, bytes } => {
-                let frozen = matches!(self.mode, Mode::Select { .. });
+                let frozen = self.mode.is_frozen();
                 if let Some(s) = self.find(id, generation) {
                     s.process_output(&bytes);
                     self.dirty |= id == self.active && !frozen;
@@ -1054,13 +1078,25 @@ impl App {
 
     fn handle_key(&mut self, key: &KeyEvent) {
         self.dirty |= self.message.take().is_some();
-        if let Mode::Select { .. } = self.mode {
+        // In select and click mode, the navigation key and the other one
+        // leave and then do what they do.
+        let pass_on = match self.mode {
+            Mode::Select { .. } => Some(self.select_key_press(key)),
+            Mode::Click { .. } => Some(self.click_key_press(key)),
+            _ => None,
+        };
+        if let Some(pass_on) = pass_on {
             self.dirty = true;
-            if !self.select_key_press(key) {
+            if !pass_on {
                 return;
             }
-        } else if self.select_key().matches(key) {
+        }
+        if self.select_key().matches(key) {
             self.start_select();
+            return;
+        }
+        if self.click_key().matches(key) {
+            self.start_click();
             return;
         }
         if matches!(self.mode, Mode::Edit { .. }) {
@@ -1199,7 +1235,10 @@ impl App {
 
     /// Freezes the screen as it is now and enters select mode, with the
     /// cursor where the active terminal's is.
-    fn start_select(&mut self) {
+    /// The screen as it is now: its picture, the rows to read (all but the
+    /// status line) with whether each wraps into the next, and the content
+    /// area, all relative to the picture.
+    fn freeze(&self) -> (ratatui::buffer::Buffer, Vec<(u16, bool)>, Rect) {
         use ratatui::backend::TestBackend;
         let area = self.host;
         let Ok(mut terminal) = ratatui::Terminal::new(TestBackend::new(area.width, area.height));
@@ -1207,7 +1246,7 @@ impl App {
         let snapshot = frame.buffer.clone();
         let l = self.areas(area);
         let screen = self.active_session().parser.screen();
-        // Lines of the terminal that wrap are copied as one, if the content
+        // Lines of the terminal that wrap are read as one, if the content
         // area spans the whole width so its rows are the screen's.
         let full_width = l.content.x == area.x && l.content.width == area.width;
         let rows = (area.y..area.y + area.height)
@@ -1217,8 +1256,16 @@ impl App {
                 (y - area.y, full_width && row < l.content.height && screen.row_wrapped(row))
             })
             .collect();
-        let (row, col) = screen.cursor_position();
-        let cursor = (l.content.x + col.min(l.content.width.saturating_sub(1)) - area.x, l.content.y + row - area.y);
+        let content = Rect { x: l.content.x - area.x, y: l.content.y - area.y, ..l.content };
+        (snapshot, rows, content)
+    }
+
+    /// Freezes the screen and enters select mode, with the cursor where the
+    /// active terminal's is.
+    fn start_select(&mut self) {
+        let (snapshot, rows, content) = self.freeze();
+        let (row, col) = self.active_session().parser.screen().cursor_position();
+        let cursor = (content.x + col.min(content.width.saturating_sub(1)), content.y + row);
         if let Some(select) = Select::new(snapshot, rows, cursor) {
             let previous = Box::new(std::mem::replace(&mut self.mode, Mode::Terminal));
             self.mode = Mode::Select { previous, select: Box::new(select) };
@@ -1226,11 +1273,83 @@ impl App {
         }
     }
 
+    /// Freezes the screen and enters click mode with the links on it.
+    fn start_click(&mut self) {
+        let (snapshot, rows, content) = self.freeze();
+        let session = self.active_session();
+        // Hyperlinks are in the active terminal's coordinates.
+        let hyperlinks = session
+            .hyperlinks()
+            .into_iter()
+            .map(|h| {
+                let cells = (h.start.0..=h.end.0)
+                    .filter(|&row| row < content.height)
+                    .map(|row| {
+                        let from = if row == h.start.0 { h.start.1 } else { 0 };
+                        let to = if row == h.end.0 { h.end.1 } else { content.width };
+                        (content.y + row, content.x + from.min(content.width)..content.x + to.min(content.width))
+                    })
+                    .filter(|(_, cols)| !cols.is_empty())
+                    .collect::<Vec<_>>();
+                // Left out where something is drawn over it, such as the
+                // info panel while navigating.
+                let shown: String = cells
+                    .iter()
+                    .flat_map(|(y, xs)| xs.clone().map(move |x| (x, *y)))
+                    .map(|xy| snapshot[xy].symbol())
+                    .collect();
+                let visible = shown.split_whitespace().eq(h.text.split_whitespace());
+                (h.url, if visible { cells } else { Vec::new() })
+            })
+            .collect();
+        let dirs = [session.tab.cwd.clone(), self.root.clone()];
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let resolve = |text: &str| {
+            let path = match text.strip_prefix("~/") {
+                Some(rest) => home.as_ref()?.join(rest),
+                None => PathBuf::from(text),
+            };
+            let found = if path.is_absolute() {
+                Some(path).filter(|p| p.exists())
+            } else {
+                dirs.iter().map(|d| d.join(&path)).find(|p| p.exists())
+            };
+            found.map(|p| p.display().to_string())
+        };
+        let click = Click::new(snapshot, &rows, hyperlinks, resolve);
+        let previous = Box::new(std::mem::replace(&mut self.mode, Mode::Terminal));
+        self.mode = Mode::Click { previous, click: Box::new(click) };
+        self.dirty = true;
+    }
+
+    /// Handles a key in click mode, like `select_key_press`.
+    fn click_key_press(&mut self, key: &KeyEvent) -> bool {
+        let leave = self.click_key().matches(key);
+        let pass_on = !leave && (self.nav_key().matches(key) || self.select_key().matches(key));
+        let Mode::Click { previous, click } = &mut self.mode else { return false };
+        let outcome = if leave || pass_on { click::Outcome::Exit } else { click.key(key) };
+        match outcome {
+            click::Outcome::None => {}
+            click::Outcome::Exit => self.mode = (**previous).clone(),
+            click::Outcome::Open(target) => {
+                self.message = Some(format!("Opening {target}"));
+                self.mode = (**previous).clone();
+                self.opened = Some(target);
+            }
+            click::Outcome::Copy(target) => {
+                self.register = Some(target.clone());
+                self.copied = Some(target);
+            }
+        }
+        pass_on
+    }
+
     /// Handles a key in select mode. Returns true when the key leaves it
-    /// and is to be handled by the mode it goes back to (the navigation key).
+    /// and is to be handled by the mode it goes back to (the navigation or
+    /// click key).
     fn select_key_press(&mut self, key: &KeyEvent) -> bool {
         let leave = self.select_key().matches(key);
-        let pass_on = !leave && self.nav_key().matches(key);
+        let pass_on = !leave && (self.nav_key().matches(key) || self.click_key().matches(key));
         let Mode::Select { previous, select } = &mut self.mode else { return false };
         let outcome = if leave || pass_on { select::Outcome::Exit } else { select.key(key) };
         match outcome {
@@ -1327,6 +1446,7 @@ impl App {
                 }
                 let key = config::key_text(&c.navigation_key);
                 let select_key = config::key_text(&c.select_key);
+                let click_key = config::key_text(&c.click_key);
                 let icons = match c.icons {
                     Icons::Auto => "auto",
                     Icons::On => "on",
@@ -1336,6 +1456,7 @@ impl App {
                     field(FieldId::Override, "Override", yes_no(c.overrides), String::new()),
                     field(FieldId::NavKey, "Navigation key", key.clone(), key),
                     field(FieldId::SelectKey, "Select key", select_key.clone(), select_key),
+                    field(FieldId::ClickKey, "Click key", click_key.clone(), click_key),
                     field(FieldId::Layout, "Layout", c.layout.name().into(), String::new()),
                     field(
                         FieldId::Sidebar,
@@ -1518,19 +1639,26 @@ impl App {
                     c.overrides = !c.overrides;
                     self.message = Some("Takes effect the next time ide starts, once saved (s)".into());
                 }
-                FieldId::NavKey => {
-                    let key = KeyBinding::parse(text).ok_or("examples: ctrl+g, alt+n, f12")?;
-                    if key == c.select_key {
-                        return Err("that is the select key".into());
+                FieldId::NavKey | FieldId::SelectKey | FieldId::ClickKey => {
+                    let examples = match id {
+                        FieldId::NavKey => "examples: ctrl+g, alt+n, f12",
+                        FieldId::SelectKey => "examples: ctrl+alt+space, alt+v, f11",
+                        _ => "examples: alt+o, ctrl+alt+o, f10",
+                    };
+                    let key = KeyBinding::parse(text).ok_or(examples)?;
+                    let others = [
+                        (FieldId::NavKey, c.navigation_key, "the navigation key"),
+                        (FieldId::SelectKey, c.select_key, "the select key"),
+                        (FieldId::ClickKey, c.click_key, "the click key"),
+                    ];
+                    if let Some((.., name)) = others.iter().find(|(f, k, _)| *f != id && *k == key) {
+                        return Err(format!("that is {name}"));
                     }
-                    c.navigation_key = key;
-                }
-                FieldId::SelectKey => {
-                    let key = KeyBinding::parse(text).ok_or("examples: ctrl+alt+space, alt+v, f11")?;
-                    if key == c.navigation_key {
-                        return Err("that is the navigation key".into());
+                    match id {
+                        FieldId::NavKey => c.navigation_key = key,
+                        FieldId::SelectKey => c.select_key = key,
+                        _ => c.click_key = key,
                     }
-                    c.select_key = key;
                 }
                 FieldId::Sidebar => c.sidebar_visible = !c.sidebar_visible,
                 FieldId::Layout => c.layout = c.layout.next(),
@@ -1561,7 +1689,7 @@ impl App {
     pub fn selected_row(&self) -> usize {
         match *self.mode.underlying() {
             Mode::Navigation { selected, .. } | Mode::Prompt { selected, .. } | Mode::Edit { selected, .. } => selected,
-            Mode::Terminal | Mode::Select { .. } => 0,
+            Mode::Terminal | Mode::Select { .. } | Mode::Click { .. } => 0,
         }
     }
 
@@ -1760,6 +1888,12 @@ impl App {
                 terminal.backend_mut().write_all(&osc)?;
                 terminal.backend_mut().flush()?;
             }
+            if let Some(target) = self.opened.take()
+                && let Err(e) = crate::clipboard::open(&target)
+            {
+                self.message = Some(format!("Cannot open {target}: {e}"));
+                self.dirty = true;
+            }
             // Don't draw while the active child is in the middle of a
             // synchronized frame.
             let now = Instant::now();
@@ -1833,7 +1967,7 @@ mod tests {
             Mode::Navigation { selected, .. } | Mode::Prompt { selected, .. } | Mode::Edit { selected, .. } => {
                 *selected
             }
-            Mode::Terminal | Mode::Select { .. } => panic!("not navigating"),
+            Mode::Terminal | Mode::Select { .. } | Mode::Click { .. } => panic!("not navigating"),
         }
     }
     fn nav_mode(selected: usize) -> Mode {

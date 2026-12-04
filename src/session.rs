@@ -45,17 +45,96 @@ struct Process {
     reaped: bool,
 }
 
-/// Answers the terminal queries vt100 leaves unhandled. Replies are written
-/// back to the child.
+/// A hyperlink (OSC 8) the child printed: `url` covers the screen from
+/// `start` to `end` (exclusive), rows and columns, where `text` was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hyperlink {
+    pub url: String,
+    pub start: (u16, u16),
+    pub end: (u16, u16),
+    pub text: String,
+    /// Printed on the alternate screen.
+    pub alternate: bool,
+}
+
+/// Hyperlinks kept per session; the oldest go first.
+const MAX_HYPERLINKS: usize = 500;
+
+/// Answers the terminal queries vt100 leaves unhandled, and keeps track of
+/// hyperlinks, which vt100 does not. Replies are written back to the child.
 #[derive(Default)]
 pub struct Responder {
     replies: Vec<u8>,
     /// Synchronized output (DEC mode 2026): the child is in the middle of a
     /// frame and the screen should not be shown until it ends the frame.
     synchronized: bool,
+    hyperlinks: Vec<Hyperlink>,
+    /// The hyperlink being printed: its URL, start and screen.
+    open: Option<(String, (u16, u16), bool)>,
+}
+
+impl Responder {
+    /// The hyperlinks still on the screen: those whose text was not
+    /// overwritten since, scrolled away or on the other screen.
+    pub fn hyperlinks(&self, screen: &vt100::Screen) -> Vec<Hyperlink> {
+        let alternate = screen.alternate_screen();
+        self.hyperlinks
+            .iter()
+            .filter(|l| {
+                l.alternate == alternate && screen.contents_between(l.start.0, l.start.1, l.end.0, l.end.1) == l.text
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 impl vt100::Callbacks for Responder {
+    /// OSC 8: `ESC ] 8 ; params ; url ST` starts a hyperlink, an empty URL
+    /// ends it.
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        let [b"8", _, url @ ..] = params else { return };
+        // The URL itself may contain semicolons.
+        let url = String::from_utf8_lossy(&url.join(&b';')).into_owned();
+        let here = screen.cursor_position();
+        if let Some((url, start, alternate)) = self.open.take()
+            && alternate == screen.alternate_screen()
+            && start < here
+        {
+            let text = screen.contents_between(start.0, start.1, here.0, here.1);
+            if !text.trim().is_empty() {
+                // A program that redraws keeps printing the same links.
+                self.hyperlinks.retain(|l| !(l.start == start && l.alternate == alternate));
+                if self.hyperlinks.len() >= MAX_HYPERLINKS {
+                    self.hyperlinks.remove(0);
+                }
+                self.hyperlinks.push(Hyperlink { url, start, end: here, text, alternate });
+            }
+        }
+        if !url.is_empty() {
+            self.open = Some((url, here, screen.alternate_screen()));
+        }
+    }
+
+    /// The top row left the screen: everything moves up one row.
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate: bool) {
+        self.hyperlinks.retain_mut(|l| {
+            if l.alternate != alternate {
+                return true;
+            }
+            if l.start.0 == 0 {
+                return false;
+            }
+            l.start.0 -= 1;
+            l.end.0 -= 1;
+            true
+        });
+        if let Some((_, start, alt)) = &mut self.open
+            && *alt == alternate
+        {
+            *start = if start.0 == 0 { (0, 0) } else { (start.0 - 1, start.1) };
+        }
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,
@@ -90,6 +169,11 @@ impl vt100::Callbacks for Responder {
 }
 
 impl Session {
+    /// The hyperlinks (OSC 8) on the screen now.
+    pub fn hyperlinks(&self) -> Vec<Hyperlink> {
+        self.parser.callbacks().hyperlinks(self.parser.screen())
+    }
+
     /// Creates the session and, unless it is lazy, starts its process.
     /// Spawn failures are shown inside the session instead of being returned.
     pub fn new(id: u64, tab: Tab, size: (u16, u16), events: &mpsc::SyncSender<Event>) -> Session {

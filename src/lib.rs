@@ -1,6 +1,7 @@
 //! `ide`: a keyboard-only terminal workspace launcher. See README.md.
 
 pub mod app;
+pub mod click;
 pub mod clipboard;
 pub mod config;
 pub mod input;

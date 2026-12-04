@@ -27,7 +27,8 @@ r restarts, d/y/p cut, copy and paste, s saves the selected config, b toggles
 the tab list and q quits.
 The select key (default Ctrl+Alt+Space) freezes the screen in any mode so you
 can move with Vim keys and select (v, V, Ctrl+V), copy (y) and paste into the
-terminal (p).
+terminal (p). The click key (default Alt+O) finds the links on the screen:
+j/k step through them and Enter opens one.
 See README.md for details.";
 
 /// Restores the host terminal when dropped, including during unwinding.

@@ -1,4 +1,4 @@
-//! Copying to the system clipboard.
+//! Copying to the system clipboard, and opening links.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -33,6 +33,22 @@ fn run(cmd: &str, args: &[&str], text: &str) -> bool {
     let Ok(mut child) = child else { return false };
     let written = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
     child.wait().is_ok_and(|status| status.success()) && written
+}
+
+/// Opens a URL or file with the default app: `open` on macOS, `xdg-open`
+/// elsewhere. Does not wait for it.
+pub fn open(target: &str) -> Result<(), String> {
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let mut child = Command::new(opener)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{opener}: {e}"))?;
+    // Reaped in the background, so it never becomes a zombie.
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// The escape sequence that sets the clipboard in terminals supporting it.

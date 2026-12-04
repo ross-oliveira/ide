@@ -669,9 +669,9 @@ fn edit_form_changes_names_commands_and_settings() {
     type_text(&mut app, "ctrl+g");
     app.handle(enter());
     assert_eq!(app.nav_key().to_string(), "Ctrl+G", "applies immediately");
-    // Past the select key, layout cycles, the tab list toggles; icons cycle
-    // off -> auto -> on.
-    for e in [ch('j'), ch('j'), enter(), ch('j'), enter(), ch('j'), enter(), enter()] {
+    // Past the select and click keys, layout cycles, the tab list toggles;
+    // icons cycle off -> auto -> on.
+    for e in [ch('j'), ch('j'), ch('j'), enter(), ch('j'), enter(), ch('j'), enter(), enter()] {
         app.handle(e);
     }
     assert_eq!(app.layout(), ide::config::Layout::Right);
@@ -874,7 +874,7 @@ fn bar_layout_shows_one_config() {
 
     // The main config's (k: back to main) Layout field cycles bottom -> top -> left, where j
     // moves down the sidebar.
-    for e in [toggle(), ch('k'), ch('c'), ch('j'), ch('j'), ch('j'), enter()] {
+    for e in [toggle(), ch('k'), ch('c'), ch('j'), ch('j'), ch('j'), ch('j'), enter()] {
         app.handle(e);
     }
     assert_eq!(app.layout(), ide::config::Layout::Top);
@@ -912,7 +912,7 @@ fn select_mode_copies_from_a_frozen_screen_and_pastes() {
         let buffer = terminal.backend().buffer().clone();
         (0..24).map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>()
     };
-    assert!(screen(&app)[23].contains("Ctrl+Alt+Space: select text"), "the tip is shown");
+    assert!(screen(&app)[23].contains("Ctrl+Alt+Space: select"), "the tip is shown");
 
     app.handle(select_key());
     assert!(matches!(app.mode, Mode::Select { .. }), "{:?}", app.mode);
@@ -955,4 +955,83 @@ fn select_mode_copies_from_a_frozen_screen_and_pastes() {
     app.handle(toggle());
     assert_eq!(app.mode, Mode::Terminal);
     app.shutdown();
+}
+
+#[test]
+fn hyperlinks_are_tracked_through_scrolling_and_overwrites() {
+    let (tx, _rx) = channel();
+    let mut s = Session::new(1, Tab { lazy: true, ..tab("true") }, (4, 30), &tx);
+    let link = |url: &str, text: &str| format!("\x1b]8;id=1;{url}\x1b\\{text}\x1b]8;;\x1b\\");
+    s.process_output(format!("a {} b\r\n", link("https://x.example/a;b", "first")).as_bytes());
+    s.process_output(format!("{}\r\n", link("https://y.example", "second")).as_bytes());
+    let links = s.hyperlinks();
+    assert_eq!(links.len(), 2);
+    assert_eq!((links[0].url.as_str(), links[0].start, links[0].end), ("https://x.example/a;b", (0, 2), (0, 7)));
+    // Scrolling moves them up; off the top they are gone.
+    s.process_output(b"3\r\n4\r\n");
+    let links = s.hyperlinks();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!((links[0].text.as_str(), links[0].start), ("second", (0, 0)));
+    // Text printed over a link removes it.
+    s.process_output(b"\x1b[1;1Hother!");
+    assert!(s.hyperlinks().is_empty());
+}
+
+fn click_key() -> Event {
+    key(KeyCode::Char('o'), KeyModifiers::ALT)
+}
+
+#[test]
+fn click_mode_opens_urls_paths_and_hyperlinks() {
+    let dir = temp_project("click");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/main.rs"), "").unwrap();
+    let output = r#"printf 'see https://plain.example/x.\\nsrc/main.rs:3 and src/nope.rs\\n\\033]8;;https://hidden.example\\033\\\\docs\\033]8;;\\033\\\\\\n'; cat"#;
+    let (mut app, rx) = app_in(&format!(r#"{{"name":"a","command":"{}"}}"#, output.replace('"', "\\\"")), dir.clone());
+    wait_for(&mut app, &rx, |s| s.contains("docs"));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    let mut screen = |app: &App| {
+        terminal.draw(|frame| ide::ui::draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..24).map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>()
+    };
+    assert!(screen(&app)[23].contains("Alt+O: links"), "the tip is shown");
+
+    app.handle(click_key());
+    let Mode::Click { click, .. } = &app.mode else { panic!("{:?}", app.mode) };
+    let targets: Vec<&str> = click.links.iter().map(|l| l.target.as_str()).collect();
+    let main = dir.join("src/main.rs").display().to_string();
+    assert_eq!(targets, ["https://plain.example/x", main.as_str(), "https://hidden.example"]);
+    // The last link is selected, and the status line shows it in full.
+    let status = screen(&app)[23].clone();
+    assert!(status.starts_with(" CLICK  3/3 link https://hidden.example"), "{status:?}");
+
+    // k, then Enter opens it and goes back to Terminal mode.
+    app.handle(ch('k'));
+    app.handle(enter());
+    assert_eq!(app.opened.take(), Some(main));
+    assert_eq!(app.mode, Mode::Terminal);
+    // g picks the first link; Enter opens it.
+    app.handle(click_key());
+    app.handle(ch('g'));
+    app.handle(enter());
+    assert_eq!(app.opened.take().as_deref(), Some("https://plain.example/x"));
+    // y copies.
+    app.handle(click_key());
+    app.handle(ch('y'));
+    assert_eq!(app.copied.take().as_deref(), Some("https://hidden.example"));
+    app.handle(click_key());
+    assert_eq!(app.mode, Mode::Terminal);
+    // From Navigation mode, the panel covers links, which are then left out;
+    // the key again goes back to Navigation mode.
+    app.handle(toggle());
+    app.handle(click_key());
+    let Mode::Click { click, .. } = &app.mode else { panic!("{:?}", app.mode) };
+    let targets: Vec<&str> = click.links.iter().map(|l| l.target.as_str()).collect();
+    assert!(!targets.contains(&"https://hidden.example"), "under the panel: {targets:?}");
+    assert_eq!(targets.len(), 3, "the panel's command shows the URL too: {targets:?}");
+    app.handle(click_key());
+    assert!(matches!(app.mode, Mode::Navigation { .. }), "{:?}", app.mode);
+    app.shutdown();
+    std::fs::remove_dir_all(dir).unwrap();
 }

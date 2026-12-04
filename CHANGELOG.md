@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.1 - 2026-12-04
+
+### Added
+
+- Click mode, a fourth mode: the click key (default Alt+O, `clickKey` in the config, Click key in the config window) freezes the screen and finds its links: hyperlinks programs print with OSC 8, URLs in the text, and paths of files that exist (also as `file:line:col`).
+- In click mode, `j`/`k` step through the links, `g`/`G` jump to the first and last, `Enter` opens one with `open` or `xdg-open`, and `y` copies it. The status line shows the selected link in full.
+- `ide` now keeps track of OSC 8 hyperlinks in each session's output, as they scroll and are overwritten.
+
+### Changed
+
+- The tips in Terminal mode are shorter, to fit the click key: `Ctrl+Alt+Space: select · Alt+O: links`.
+- In select and click mode, the other mode's key and the navigation key leave and then do what they do.
+
+### Fixed
+
+- Release binaries: 0.6.0 has none, because GitHub never started its Apple Silicon build. That build now runs on the same Intel macOS runner as the x86_64 one, cross-compiled.
+
 ## 0.6.0 - 2026-12-04
 
 ### Added

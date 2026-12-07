@@ -1035,3 +1035,213 @@ fn click_mode_opens_urls_paths_and_hyperlinks() {
     app.shutdown();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn alt(c: char) -> Event {
+    key(KeyCode::Char(c), KeyModifiers::ALT)
+}
+
+/// Feeds the app's events until `done` holds or the timeout expires. There
+/// is no signal thread here, so SIGCHLD is delivered on every turn.
+fn pump_app(app: &mut App, rx: &Receiver<Event>, done: impl Fn(&App) -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done(app) {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false };
+        if let Ok(e) = rx.recv_timeout(left.min(Duration::from_millis(50))) {
+            app.handle(e);
+        }
+        app.handle(Event::Signal(libc::SIGCHLD));
+    }
+    true
+}
+
+fn float_text(app: &App) -> String {
+    app.float.as_ref().map_or_else(String::new, |f| contents(&f.session))
+}
+
+#[test]
+fn floats_close_on_success_and_stay_on_failure() {
+    let (mut app, rx) = app_with(
+        &[(
+            "ide.json",
+            r#"{"icons":"off","tabs":[{"name":"a","command":"cat"}],"popups":[
+                {"name":"ok","command":"cat","key":"alt+e"},
+                {"name":"fail","command":"printf boom; exit 3"}]}"#,
+        )],
+        std::env::temp_dir(),
+    );
+    // The key opens the float; typing goes to it, not to the tab.
+    app.handle(alt('e'));
+    assert_eq!(app.mode, Mode::Terminal);
+    assert!(app.float.as_ref().is_some_and(|f| f.session.is_running() && !f.hidden));
+    type_text(&mut app, "hi\r");
+    assert!(pump_app(&mut app, &rx, |app| float_text(app).matches("hi").count() >= 2), "{:?}", float_text(&app));
+    assert!(!contents(app.active_session()).contains("hi"));
+    // Exiting with status 0 closes it.
+    app.handle(key(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(pump_app(&mut app, &rx, |app| app.float.is_none()), "the float stayed");
+
+    // From the Run window: the form, then r. A failure stays until a key.
+    for e in [toggle(), ch('o'), ch('j'), enter()] {
+        app.handle(e);
+    }
+    assert!(matches!(&app.mode, Mode::Launch { id, .. } if id == "popup:ide.json:fail"), "{:?}", app.mode);
+    app.handle(ch('r'));
+    let failed =
+        |app: &App| app.float.as_ref().is_some_and(|f| f.session.status == Status::Exited("exit code 3".into()));
+    assert!(pump_app(&mut app, &rx, failed));
+    assert!(pump_app(&mut app, &rx, |app| float_text(app).contains("boom")));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|frame| ide::ui::draw(frame, &app)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let screen: String =
+        (0..30).map(|y| (0..100).map(|x| buffer[(x, y)].symbol()).collect::<String>() + "\n").collect();
+    assert!(screen.contains("fail · exit code 3 · any key closes"), "{screen}");
+    app.handle(ch('z'));
+    assert!(app.float.is_none());
+    assert_eq!(app.mode, Mode::Terminal);
+    app.shutdown();
+}
+
+#[test]
+fn floats_hide_show_close_and_move_to_a_terminal() {
+    let (mut app, _rx) = app_with(
+        &[(
+            "ide.json",
+            r#"{"icons":"off","tabs":[{"name":"a","command":"cat"}],"popups":[{"name":"scratch","command":"cat","key":"alt+e"}]}"#,
+        )],
+        std::env::temp_dir(),
+    );
+    app.handle(alt('e'));
+    // x asks while it runs; n keeps it.
+    for e in [toggle(), ch('x')] {
+        app.handle(e);
+    }
+    assert!(matches!(app.mode, Mode::Navigation { confirm: Some(Confirm::CloseFloat), .. }), "{:?}", app.mode);
+    app.handle(ch('n'));
+    assert!(app.float.is_some());
+    // Esc goes back into it; opening a tab hides it, and its key shows it.
+    app.handle(esc());
+    assert!(app.float_shown().is_some() && app.mode == Mode::Terminal);
+    for e in [toggle(), ch('1')] {
+        app.handle(e);
+    }
+    assert!(app.float.as_ref().is_some_and(|f| f.hidden && f.session.is_running()));
+    let id = app.float.as_ref().unwrap().session.id;
+    // q asks while it runs, hidden or not.
+    for e in [toggle(), ch('q')] {
+        app.handle(e);
+    }
+    assert!(matches!(app.mode, Mode::Navigation { confirm: Some(Confirm::Quit), .. }), "{:?}", app.mode);
+    for e in [esc(), esc()] {
+        app.handle(e);
+    }
+    app.handle(alt('e'));
+    assert_eq!(app.float_shown().map(|f| f.session.id), Some(id), "the same float is shown again");
+    // m makes it a terminal in the Scripts folder, still running.
+    for e in [toggle(), ch('m')] {
+        app.handle(e);
+    }
+    assert!(app.float.is_none());
+    assert_eq!(tree(&app), ["a", "Scripts[scratch]"]);
+    assert_eq!(app.active, id);
+    assert!(app.active_session().is_running() && app.active_session().tab.lazy);
+    // A new float: x then y closes it.
+    app.handle(alt('e'));
+    for e in [toggle(), ch('x'), ch('y')] {
+        app.handle(e);
+    }
+    assert!(app.float.is_none());
+    app.shutdown();
+}
+
+#[test]
+fn scripts_ask_for_variables_and_run_in_the_scripts_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_project("scripts");
+    let scripts = dir.join(".ide/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    let script = r#"#!/bin/sh
+# @description Greets someone
+# @key alt+g
+# @var NAME "Name" default=world
+# @var LOUD "Loud" type=bool
+printf 'hello %s loud=%s\n' "$NAME" "$LOUD"
+"#;
+    std::fs::write(scripts.join("greet.sh"), script).unwrap();
+    std::fs::set_permissions(scripts.join("greet.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(scripts.join("todo.sh"), "echo\n").unwrap();
+    let (mut app, rx) =
+        app_with(&[("ide.json", r#"{"icons":"off","tabs":[{"name":"a","command":"cat"}]}"#)], dir.clone());
+    for e in [toggle(), ch('o')] {
+        app.handle(e);
+    }
+    let names: Vec<String> = app.run_list("").into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["greet", "todo"]);
+    // A script that can't run says why.
+    for e in [ch('j'), enter()] {
+        app.handle(e);
+    }
+    assert!(app.message.as_deref().is_some_and(|m| m.contains("chmod +x")), "{:?}", app.message);
+    assert!(matches!(app.mode, Mode::Run { cursor: 1, .. }), "{:?}", app.mode);
+    // Filtering, then the form: type a name, toggle the flag, run.
+    for e in [ch('/'), ch('g'), ch('r'), enter()] {
+        app.handle(e);
+    }
+    assert!(matches!(&app.mode, Mode::Launch { values, .. } if values == &["world", "false"]), "{:?}", app.mode);
+    app.handle(enter());
+    app.handle(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    type_text(&mut app, "ide");
+    for e in [enter(), ch('j'), ch(' '), ch('r')] {
+        app.handle(e);
+    }
+    assert_eq!(app.mode, Mode::Terminal);
+    assert_eq!(tree(&app), ["a", "Scripts[greet]"]);
+    let command = app.active_session().tab.command.clone();
+    assert_eq!(command.as_deref(), Some("env NAME=ide LOUD=true ./.ide/scripts/greet.sh"));
+    wait_for(&mut app, &rx, |text| text.contains("hello ide loud=true"));
+    // The form starts with the last values; the key runs with them at once.
+    for e in [toggle(), ch('o'), enter()] {
+        app.handle(e);
+    }
+    assert!(matches!(&app.mode, Mode::Launch { values, .. } if values == &["ide", "true"]), "{:?}", app.mode);
+    for e in [esc(), esc(), esc()] {
+        app.handle(e);
+    }
+    app.handle(alt('g'));
+    assert_eq!(tree(&app), ["a", "Scripts[greet,greet]"]);
+    wait_for(&mut app, &rx, |text| text.contains("hello ide loud=true"));
+    // Saving keeps the runs, lazy, with their values.
+    for e in [toggle(), ch('s')] {
+        app.handle(e);
+    }
+    let saved = std::fs::read_to_string(dir.join("ide.json")).unwrap();
+    assert!(saved.contains(r#""command": "env NAME=ide LOUD=true ./.ide/scripts/greet.sh""#), "{saved}");
+    assert!(saved.contains(r#""lazy": true"#), "{saved}");
+    app.shutdown();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn runs_without_a_scripts_folder_and_temporary_files() {
+    let (mut app, rx) = app_with(
+        &[(
+            "ide.json",
+            r#"{"icons":"off","scriptsFolder":"","tabs":[{"name":"a","command":"cat"}],"popups":[
+                {"name":"show","command":"echo FILE={tmpfile}; sleep 30","key":"alt+t"},
+                {"name":"here","command":"cat","key":"alt+h","run":"folder"}]}"#,
+        )],
+        std::env::temp_dir(),
+    );
+    app.handle(alt('h'));
+    assert_eq!(tree(&app), ["a", "here"]);
+    app.handle(alt('t'));
+    assert!(pump_app(&mut app, &rx, |app| float_text(app).contains(".txt")), "{:?}", float_text(&app));
+    let text = float_text(&app);
+    let path = PathBuf::from(text.split("FILE=").nth(1).unwrap().split_whitespace().next().unwrap());
+    assert!(path.exists(), "{path:?}");
+    for e in [toggle(), ch('x'), ch('y')] {
+        app.handle(e);
+    }
+    assert!(!path.exists(), "the temporary file was left behind");
+    app.shutdown();
+}

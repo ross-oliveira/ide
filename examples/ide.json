@@ -13,5 +13,9 @@
       ]
     },
     { "name": "Shell" }
+  ],
+  "popups": [
+    { "name": "Scratch", "command": "nvim {tmpfile}", "key": "alt+e" },
+    { "name": "Tests", "command": "pnpm test", "run": "folder" }
   ]
 }

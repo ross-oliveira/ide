@@ -23,8 +23,8 @@ j/k select, h/l jump between configs (the other way round in a top or
 bottom bar), Enter
 or 1-9 open a session or fold a folder, n adds a new terminal, f a new
 folder, e opens the selection's window, c its config's window, x closes,
-r restarts, d/y/p cut, copy and paste, s saves the selected config, b toggles
-the tab list and q quits.
+r restarts, d/y/p cut, copy and paste, s saves the selected config, o opens
+the Run window (popups and .ide/scripts), b toggles the tab list and q quits.
 The select key (default Ctrl+Alt+Space) freezes the screen in any mode so you
 can move with Vim keys and select (v, V, Ctrl+V), copy (y) and paste into the
 terminal (p). The click key (default Alt+O) finds the links on the screen:

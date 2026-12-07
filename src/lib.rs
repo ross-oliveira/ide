@@ -5,6 +5,7 @@ pub mod click;
 pub mod clipboard;
 pub mod config;
 pub mod input;
+pub mod scripts;
 pub mod select;
 pub mod session;
 pub mod ui;

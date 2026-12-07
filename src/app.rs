@@ -1,13 +1,19 @@
 //! Application state, navigation, session lifecycle and the main loop.
 
+mod launch;
+
+pub use launch::{EntryKind, Float, RunEntry};
+
 use crate::click::{self, Click};
-use crate::config::{self, Config, Entry, Icons, Layout, Source, Tab};
+use crate::config::{self, Config, Entry, Icons, Layout, RunIn, Source, Tab};
 use crate::input::{self, KeyBinding};
+use crate::scripts::Script;
 use crate::select::{self, Select};
 use crate::session::{self, Session, Status};
 use crate::ui;
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
@@ -58,6 +64,27 @@ pub enum Mode {
         previous: Box<Mode>,
         click: Box<Click>,
     },
+    /// The popups and scripts to run, opened with `o` while navigating.
+    /// `cursor` is a position in the list as filtered by `filter`, which is
+    /// being typed while `typing`.
+    Run {
+        selected: usize,
+        cursor: usize,
+        filter: String,
+        typing: bool,
+    },
+    /// The form that asks how to run the popup or script `id`, and with
+    /// which values for its variables.
+    Launch {
+        selected: usize,
+        id: String,
+        /// The variables, then Run in, then the Run button.
+        field: usize,
+        values: Vec<String>,
+        run: RunIn,
+        /// The text being typed into a variable.
+        input: Option<String>,
+    },
 }
 
 impl Mode {
@@ -80,6 +107,8 @@ pub enum Confirm {
     Close,
     Restart,
     Quit,
+    /// Closing the float while its program runs.
+    CloseFloat,
     /// Saving over an existing file: its name, and what would change (see
     /// `diff_lines`).
     Overwrite {
@@ -130,6 +159,9 @@ pub enum Action {
     /// Open the window of the configuration the row belongs to.
     EditConfig(usize),
     ToggleSidebar,
+    /// Open the Run window.
+    OpenRun,
+    CloseFloat,
     Quit,
 }
 
@@ -214,7 +246,9 @@ pub fn navigate(mode: &mut Mode, key: &KeyEvent, nav_key: &KeyBinding, rows: &[N
             return Action::None;
         }
         Mode::Prompt { .. } => return prompt_key(mode, key),
-        Mode::Edit { .. } | Mode::Select { .. } | Mode::Click { .. } => return Action::None,
+        Mode::Edit { .. } | Mode::Select { .. } | Mode::Click { .. } | Mode::Run { .. } | Mode::Launch { .. } => {
+            return Action::None;
+        }
         Mode::Navigation { selected, confirm } => (*selected, confirm),
     };
 
@@ -224,6 +258,7 @@ pub fn navigate(mode: &mut Mode, key: &KeyEvent, nav_key: &KeyBinding, rows: &[N
                 Confirm::Close => Action::Close(sel),
                 Confirm::Restart => Action::Restart(sel),
                 Confirm::Quit => Action::Quit,
+                Confirm::CloseFloat => Action::CloseFloat,
                 Confirm::Overwrite { file, .. } => Action::Save { file, overwrite: true },
             },
             KeyCode::Char('n') | KeyCode::Esc => Action::None,
@@ -297,6 +332,7 @@ pub fn navigate(mode: &mut Mode, key: &KeyEvent, nav_key: &KeyBinding, rows: &[N
         KeyCode::Char('P') => (None, Action::Paste { row: sel, after: false }),
         KeyCode::Char('r') if kind == Some(RowKind::Session) => ask(Confirm::Restart, Action::Restart(sel)),
         KeyCode::Char('b') => (None, Action::ToggleSidebar),
+        KeyCode::Char('o') => (None, Action::OpenRun),
         KeyCode::Char('q') if rows.iter().any(|r| r.running) => (Some(Confirm::Quit), Action::None),
         KeyCode::Char('q') => (None, Action::Quit),
         KeyCode::Esc => {
@@ -324,14 +360,14 @@ fn select(mode: &mut Mode, row: usize) -> Action {
 
 /// Applies an editing key (Backspace, Ctrl+U, a character) to a text field.
 /// Returns false for keys that do not edit.
-fn edit_text(text: &mut String, key: &KeyEvent) -> bool {
+fn edit_text(text: &mut String, key: &KeyEvent, max: usize) -> bool {
     match key.code {
         KeyCode::Backspace => drop(text.pop()),
         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => text.clear(),
         KeyCode::Char(c)
             if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                 && !c.is_control()
-                && text.chars().count() < PROMPT_MAX_CHARS =>
+                && text.chars().count() < max =>
         {
             text.push(c)
         }
@@ -364,7 +400,7 @@ fn prompt_key(mode: &mut Mode, key: &KeyEvent) -> Action {
             },
         },
         _ => {
-            if edit_text(text, key) {
+            if edit_text(text, key, PROMPT_MAX_CHARS) {
                 *error = None;
             }
             return Action::None;
@@ -407,6 +443,8 @@ pub struct ConfigHeader {
     pub icons: Icons,
     pub layout: Layout,
     pub overrides: bool,
+    pub scripts_folder: String,
+    pub popups: Vec<config::Popup>,
 }
 
 impl ConfigHeader {
@@ -620,6 +658,14 @@ pub struct App {
     pub copied: Option<String>,
     /// A link still to be opened by the main loop.
     pub opened: Option<String>,
+    /// A popup or script running in a window over the tabs.
+    pub float: Option<Float>,
+    /// The scripts in `.ide/scripts`, as last read.
+    pub scripts: Vec<Script>,
+    /// The values and target each popup or script last ran with, by id.
+    remembered: HashMap<String, (Vec<String>, RunIn)>,
+    /// Temporary files made for `{tmpfile}`, removed with their session.
+    tmpfiles: Vec<(u64, PathBuf)>,
     root: PathBuf,
     /// The host terminal's area, as last drawn.
     host: Rect,
@@ -685,6 +731,10 @@ impl App {
             register: None,
             copied: None,
             opened: None,
+            float: None,
+            scripts: Vec::new(),
+            remembered: HashMap::new(),
+            tmpfiles: Vec::new(),
             root,
             host: area,
             content_size: ui::pty_size(ui::layout(area, sidebar_visible, layout).content),
@@ -708,6 +758,7 @@ impl App {
             Some(id) => id,
             None => app.new_shell(None, 0),
         };
+        app.refresh_scripts();
         app.start_active();
         app
     }
@@ -724,6 +775,8 @@ impl App {
             icons: config.icons,
             layout: config.layout,
             overrides: config.overrides,
+            scripts_folder: config.scripts_folder.clone(),
+            popups: config.popups.clone(),
         })
     }
 
@@ -984,6 +1037,8 @@ impl App {
             layout: header.layout,
             overrides: header.overrides,
             entries,
+            scripts_folder: header.scripts_folder.clone(),
+            popups: header.popups.clone(),
         }
     }
 
@@ -1028,6 +1083,10 @@ impl App {
         if let Some(s) = self.sessions_mut().find(|s| s.id == active) {
             s.resize(rows, cols);
         }
+        let (rows, cols) = ui::pty_size(ui::float_inner(self.float_outer(area)));
+        if let Some(f) = &mut self.float {
+            f.session.resize(rows, cols);
+        }
     }
 
     pub fn handle(&mut self, event: Event) {
@@ -1036,7 +1095,7 @@ impl App {
             Event::Term(TermEvent::Paste(text)) => {
                 // Pastes go to the child only; they never trigger navigation.
                 if self.mode == Mode::Terminal {
-                    let session = self.active_session();
+                    let session = self.focused_session();
                     session.write(input::encode_paste(&text, session.parser.screen().bracketed_paste()));
                 }
             }
@@ -1050,22 +1109,28 @@ impl App {
             Event::Term(_) => {}
             Event::Output { id, generation, bytes } => {
                 let frozen = self.mode.is_frozen();
+                let shown = id == self.active || self.float_shown().is_some_and(|f| f.session.id == id);
                 if let Some(s) = self.find(id, generation) {
                     s.process_output(&bytes);
-                    self.dirty |= id == self.active && !frozen;
+                    self.dirty |= shown && !frozen;
                 }
             }
             Event::Eof { id, generation } => {
                 if let Some(s) = self.find(id, generation) {
                     self.dirty |= s.poll_exit();
                 }
+                self.settle_float();
             }
             Event::Signal(libc::SIGCHLD) => {
                 let mut changed = false;
                 for s in self.sessions_mut() {
                     changed |= s.poll_exit();
                 }
+                if let Some(f) = &mut self.float {
+                    changed |= f.session.poll_exit();
+                }
                 self.dirty |= changed;
+                self.settle_float();
             }
             Event::Signal(_) => self.quit = true,
         }
@@ -1073,6 +1138,9 @@ impl App {
 
     /// The session with this id, if `generation` is still current.
     fn find(&mut self, id: u64, generation: u64) -> Option<&mut Session> {
+        if self.float.as_ref().is_some_and(|f| f.session.id == id && f.session.generation == generation) {
+            return self.float.as_mut().map(|f| &mut f.session);
+        }
         self.sessions_mut().find(|s| s.id == id && s.generation == generation)
     }
 
@@ -1099,9 +1167,20 @@ impl App {
             self.start_click();
             return;
         }
+        if self.float_key(key) {
+            self.dirty = true;
+            self.start_active();
+            return;
+        }
         if matches!(self.mode, Mode::Edit { .. }) {
             self.dirty = true;
             self.edit_key(key);
+            self.start_active();
+            return;
+        }
+        if matches!(self.mode, Mode::Run { .. } | Mode::Launch { .. }) {
+            self.dirty = true;
+            self.run_window_key(key);
             self.start_active();
             return;
         }
@@ -1116,6 +1195,7 @@ impl App {
             && self.layout().is_bar()
             && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let action = match key.code {
+            _ if self.float_nav_key(key) => Action::None,
             KeyCode::Char('h' | 'l') | KeyCode::Left | KeyCode::Right if bar => {
                 bar_move(&mut self.mode, matches!(key.code, KeyCode::Char('l') | KeyCode::Right), &nav_rows);
                 Action::None
@@ -1132,10 +1212,11 @@ impl App {
             self.dirty = true;
         }
         let row = |r: usize| rows.get(r).copied();
+        let opens_tab = matches!(action, Action::Activate(_) | Action::NewShell(_));
         match action {
             Action::None => {}
             Action::Forward => {
-                let session = self.active_session();
+                let session = self.focused_session();
                 let bytes = input::encode_key(key, session.parser.screen().application_cursor());
                 if !bytes.is_empty() {
                     session.write(bytes);
@@ -1228,7 +1309,13 @@ impl App {
                 let c = self.main_config_mut();
                 c.sidebar_visible = !c.sidebar_visible;
             }
+            Action::OpenRun => self.open_run(),
+            Action::CloseFloat => self.close_float(),
             Action::Quit => self.quit = true,
+        }
+        // Opening a tab hides the float.
+        if opens_tab && let Some(f) = &mut self.float {
+            f.hidden = true;
         }
         self.start_active();
     }
@@ -1245,18 +1332,19 @@ impl App {
         let Ok(frame) = terminal.draw(|frame| ui::draw(frame, self));
         let snapshot = frame.buffer.clone();
         let l = self.areas(area);
-        let screen = self.active_session().parser.screen();
+        let focus = self.focus_area();
+        let screen = self.focused_session().parser.screen();
         // Lines of the terminal that wrap are read as one, if the content
         // area spans the whole width so its rows are the screen's.
-        let full_width = l.content.x == area.x && l.content.width == area.width;
+        let full_width = focus.x == area.x && focus.width == area.width;
         let rows = (area.y..area.y + area.height)
             .filter(|&y| l.status.height == 0 || y != l.status.y)
             .map(|y| {
-                let row = y.wrapping_sub(l.content.y);
-                (y - area.y, full_width && row < l.content.height && screen.row_wrapped(row))
+                let row = y.wrapping_sub(focus.y);
+                (y - area.y, full_width && row < focus.height && screen.row_wrapped(row))
             })
             .collect();
-        let content = Rect { x: l.content.x - area.x, y: l.content.y - area.y, ..l.content };
+        let content = Rect { x: focus.x - area.x, y: focus.y - area.y, ..focus };
         (snapshot, rows, content)
     }
 
@@ -1264,7 +1352,7 @@ impl App {
     /// active terminal's is.
     fn start_select(&mut self) {
         let (snapshot, rows, content) = self.freeze();
-        let (row, col) = self.active_session().parser.screen().cursor_position();
+        let (row, col) = self.focused_session().parser.screen().cursor_position();
         let cursor = (content.x + col.min(content.width.saturating_sub(1)), content.y + row);
         if let Some(select) = Select::new(snapshot, rows, cursor) {
             let previous = Box::new(std::mem::replace(&mut self.mode, Mode::Terminal));
@@ -1276,7 +1364,7 @@ impl App {
     /// Freezes the screen and enters click mode with the links on it.
     fn start_click(&mut self) {
         let (snapshot, rows, content) = self.freeze();
-        let session = self.active_session();
+        let session = self.focused_session();
         // Hyperlinks are in the active terminal's coordinates.
         let hyperlinks = session
             .hyperlinks()
@@ -1366,7 +1454,7 @@ impl App {
                 };
                 self.register = Some(text.clone());
                 self.mode = Mode::Terminal;
-                let session = self.active_session();
+                let session = self.focused_session();
                 session.write(input::encode_paste(&text, session.parser.screen().bracketed_paste()));
             }
         }
@@ -1508,7 +1596,7 @@ impl App {
                     }
                 },
                 _ => {
-                    if edit_text(&mut text, key) {
+                    if edit_text(&mut text, key, PROMPT_MAX_CHARS) {
                         error = None;
                     }
                     input = Some(text);
@@ -1615,6 +1703,7 @@ impl App {
             return Ok(());
         }
         let i = target.item();
+        let taken = self.run_keys();
         let files: Vec<String> = self
             .items
             .iter()
@@ -1654,6 +1743,9 @@ impl App {
                     if let Some((.., name)) = others.iter().find(|(f, k, _)| *f != id && *k == key) {
                         return Err(format!("that is {name}"));
                     }
+                    if let Some((_, name)) = taken.iter().find(|(k, _)| *k == key) {
+                        return Err(format!("that is the key of {name}"));
+                    }
                     match id {
                         FieldId::NavKey => c.navigation_key = key,
                         FieldId::SelectKey => c.select_key = key,
@@ -1688,7 +1780,11 @@ impl App {
 
     pub fn selected_row(&self) -> usize {
         match *self.mode.underlying() {
-            Mode::Navigation { selected, .. } | Mode::Prompt { selected, .. } | Mode::Edit { selected, .. } => selected,
+            Mode::Navigation { selected, .. }
+            | Mode::Prompt { selected, .. }
+            | Mode::Edit { selected, .. }
+            | Mode::Run { selected, .. }
+            | Mode::Launch { selected, .. } => selected,
             Mode::Terminal | Mode::Select { .. } | Mode::Click { .. } => 0,
         }
     }
@@ -1861,10 +1957,16 @@ impl App {
         if let Mode::Navigation { selected, .. } = &mut self.mode {
             *selected = (*selected).min(last);
         }
+        self.sweep_tmpfiles();
     }
 
     pub fn shutdown(&mut self) {
-        session::stop_all(&mut self.sessions_mut().collect::<Vec<_>>(), STOP_GRACE * 2);
+        let mut all: Vec<&mut Session> = sessions_in_mut(&mut self.items).collect();
+        all.extend(self.float.as_mut().map(|f| &mut f.session));
+        session::stop_all(&mut all, STOP_GRACE * 2);
+        for (_, path) in self.tmpfiles.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// Runs until quit: handles queued events (within a time budget), then
@@ -1897,7 +1999,7 @@ impl App {
             // Don't draw while the active child is in the middle of a
             // synchronized frame.
             let now = Instant::now();
-            let draw_at = self.dirty.then(|| self.active_session().sync_deadline().unwrap_or(now));
+            let draw_at = self.dirty.then(|| self.focused_session().sync_deadline().unwrap_or(now));
             if draw_at.is_some_and(|t| t <= now) {
                 let size = terminal.size()?;
                 self.sync_size(Rect::new(0, 0, size.width, size.height));
@@ -1905,7 +2007,7 @@ impl App {
                 terminal.draw(|frame| ui::draw(frame, self))?;
                 let style = match self.mode {
                     Mode::Select { .. } => vt100::CursorStyle::SteadyBlock,
-                    _ => self.active_session().parser.screen().cursor_style(),
+                    _ => self.focused_session().parser.screen().cursor_style(),
                 };
                 if style != cursor_style {
                     cursor_style = style;
@@ -1967,7 +2069,7 @@ mod tests {
             Mode::Navigation { selected, .. } | Mode::Prompt { selected, .. } | Mode::Edit { selected, .. } => {
                 *selected
             }
-            Mode::Terminal | Mode::Select { .. } | Mode::Click { .. } => panic!("not navigating"),
+            _ => panic!("not navigating"),
         }
     }
     fn nav_mode(selected: usize) -> Mode {
@@ -2078,9 +2180,11 @@ mod tests {
         // Save as, new configs, lazy and layout are in the windows.
         let mut mode = nav_mode(0);
         assert_eq!(run(&mut mode, &[key('s')], &[true]), [Action::SaveSelected]);
-        let keys = [key('N'), key('a'), key('o'), key('z'), key('L'), key('0')];
+        let keys = [key('N'), key('a'), key('z'), key('L'), key('0'), key('m')];
         assert!(run(&mut mode, &keys, &[true]).iter().all(|a| *a == Action::None));
         assert_eq!(mode, nav_mode(0));
+        // o opens the Run window.
+        assert_eq!(run(&mut mode, &[key('o')], &[true]), [Action::OpenRun]);
     }
 
     #[test]

@@ -21,6 +21,10 @@ pub struct Config {
     pub overrides: bool,
     /// Top-level sidebar entries in order.
     pub entries: Vec<Entry>,
+    /// The folder that terminals started by popups and scripts go into; empty
+    /// for none (they go at the end of the config).
+    pub scripts_folder: String,
+    pub popups: Vec<Popup>,
 }
 
 impl Default for Config {
@@ -34,6 +38,8 @@ impl Default for Config {
             layout: Layout::Bottom,
             overrides: false,
             entries: Vec::new(),
+            scripts_folder: DEFAULT_SCRIPTS_FOLDER.into(),
+            popups: Vec::new(),
         }
     }
 }
@@ -41,6 +47,7 @@ impl Default for Config {
 const DEFAULT_KEY: &str = "ctrl+space";
 const DEFAULT_SELECT_KEY: &str = "ctrl+alt+space";
 const DEFAULT_CLICK_KEY: &str = "alt+o";
+pub const DEFAULT_SCRIPTS_FOLDER: &str = "Scripts";
 
 /// A configuration together with the file it comes from (relative to the
 /// project directory) and is saved to.
@@ -72,6 +79,46 @@ pub struct Tab {
     pub cwd: PathBuf,
     /// Start the command only when the session is first opened.
     pub lazy: bool,
+}
+
+/// Where a popup or script runs: in a float over the current tab, or as a
+/// new terminal in the scripts folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunIn {
+    #[default]
+    Float,
+    Folder,
+}
+
+impl RunIn {
+    pub fn name(self) -> &'static str {
+        match self {
+            RunIn::Float => "float",
+            RunIn::Folder => "folder",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<RunIn> {
+        [RunIn::Float, RunIn::Folder].into_iter().find(|r| r.name() == text.trim())
+    }
+
+    pub fn next(self) -> RunIn {
+        match self {
+            RunIn::Float => RunIn::Folder,
+            RunIn::Folder => RunIn::Float,
+        }
+    }
+}
+
+/// A command to run on demand, from the Run window or with its key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Popup {
+    pub name: String,
+    /// `{tmpfile}` in it stands for a new empty temporary file.
+    pub command: String,
+    pub key: Option<KeyBinding>,
+    pub run: RunIn,
+    pub cwd: PathBuf,
 }
 
 /// Whether the sidebar shows Nerd Font icons for folders and terminals.
@@ -155,8 +202,25 @@ struct RawConfig {
     layout: Option<String>,
     #[serde(rename = "override", skip_serializing_if = "Option::is_none")]
     overrides: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scripts_folder: Option<String>,
     #[serde(default)]
     tabs: Vec<RawTab>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    popups: Vec<RawPopup>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawPopup {
+    name: String,
+    command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
 }
 
 /// A tab, or a folder when `tabs` is present.
@@ -284,6 +348,36 @@ impl Config {
             }
             entries.push(Entry::Folder(Folder { name, collapsed: raw_tab.collapsed.unwrap_or(false), tabs }));
         }
+        let mut popups: Vec<Popup> = Vec::new();
+        for (i, raw_popup) in raw.popups.into_iter().enumerate() {
+            let at = format!("popups[{i}]");
+            check_name(&raw_popup.name, &at)?;
+            let at = format!("{at} ({:?})", raw_popup.name);
+            if raw_popup.command.trim().is_empty() {
+                return Err(format!("{at}: \"command\" must not be empty"));
+            }
+            let key = match raw_popup.key.as_deref() {
+                None => None,
+                Some(text) => Some(KeyBinding::parse(text).ok_or_else(|| {
+                    format!("{at}: invalid key {text:?} (examples: \"alt+e\", \"ctrl+alt+e\", \"f5\")")
+                })?),
+            };
+            if let Some(key) = key {
+                if let Some((name, _)) = keys.iter().find(|(_, k)| *k == key) {
+                    return Err(format!("{at}: key {:?} is already {name}", self::key_text(&key)));
+                }
+                if let Some(other) = popups.iter().find(|p| p.key == Some(key)) {
+                    return Err(format!("{at}: key {:?} is already popup {:?}", self::key_text(&key), other.name));
+                }
+            }
+            let run = match raw_popup.run.as_deref() {
+                None => RunIn::Float,
+                Some(text) => RunIn::parse(text)
+                    .ok_or_else(|| format!("{at}: invalid run {text:?} (expected \"float\" or \"folder\")"))?,
+            };
+            let cwd = parse_cwd(raw_popup.cwd, &at, root)?;
+            popups.push(Popup { name: raw_popup.name, command: raw_popup.command, key, run, cwd });
+        }
         Ok(Config {
             navigation_key,
             select_key,
@@ -293,20 +387,23 @@ impl Config {
             layout,
             overrides: raw.overrides.unwrap_or(false),
             entries,
+            scripts_folder: raw.scripts_folder.map_or_else(|| DEFAULT_SCRIPTS_FOLDER.into(), |f| f.trim().to_string()),
+            popups,
         })
     }
 
     /// Serializes the configuration as pretty-printed `ide.json` text. Working
     /// directories inside `root` are written relative to it.
     pub fn to_json(&self, root: &Path) -> String {
+        let cwd = |dir: &Path| match dir.strip_prefix(root) {
+            Ok(rel) if rel.as_os_str().is_empty() => None,
+            Ok(rel) => Some(rel.to_string_lossy().into()),
+            Err(_) => Some(dir.to_string_lossy().into()),
+        };
         let tab = |t: &Tab| RawTab {
             name: t.name.clone(),
             command: t.command.clone(),
-            cwd: match t.cwd.strip_prefix(root) {
-                Ok(rel) if rel.as_os_str().is_empty() => None,
-                Ok(rel) => Some(rel.to_string_lossy().into()),
-                Err(_) => Some(t.cwd.to_string_lossy().into()),
-            },
+            cwd: cwd(&t.cwd),
             lazy: t.lazy.then_some(true),
             collapsed: None,
             tabs: None,
@@ -323,6 +420,18 @@ impl Config {
                 Icons::Off => Some("off".into()),
             },
             layout: (self.layout != Layout::Bottom).then(|| self.layout.name().into()),
+            scripts_folder: Some(self.scripts_folder.clone()).filter(|f| f != DEFAULT_SCRIPTS_FOLDER),
+            popups: self
+                .popups
+                .iter()
+                .map(|p| RawPopup {
+                    name: p.name.clone(),
+                    command: p.command.clone(),
+                    key: p.key.as_ref().map(key_text),
+                    run: (p.run != RunIn::Float).then(|| p.run.name().into()),
+                    cwd: cwd(&p.cwd),
+                })
+                .collect(),
             tabs: self
                 .entries
                 .iter()
@@ -361,12 +470,16 @@ fn parse_tab(raw: RawTab, at: &str, root: &Path) -> Result<Tab, String> {
     if raw.command.as_deref().is_some_and(|c| c.trim().is_empty()) {
         return Err(format!("{at}: \"command\" must not be empty (omit it for a shell)"));
     }
-    let cwd = match raw.cwd {
-        Some(dir) if dir.trim().is_empty() => return Err(format!("{at}: \"cwd\" must not be empty")),
-        Some(dir) => root.join(dir),
-        None => root.to_path_buf(),
-    };
+    let cwd = parse_cwd(raw.cwd, &at, root)?;
     Ok(Tab { name: raw.name, command: raw.command, cwd, lazy: raw.lazy.unwrap_or(false) })
+}
+
+fn parse_cwd(dir: Option<String>, at: &str, root: &Path) -> Result<PathBuf, String> {
+    match dir {
+        Some(dir) if dir.trim().is_empty() => Err(format!("{at}: \"cwd\" must not be empty")),
+        Some(dir) => Ok(root.join(dir)),
+        None => Ok(root.to_path_buf()),
+    }
 }
 
 /// The text form of a key binding, as written in `navigationKey`.
@@ -552,6 +665,17 @@ mod tests {
             (r#"{"layout":"middle"}"#, "invalid layout"),
             (r#"{"sidebarVisible":"yes"}"#, "invalid type"),
             (r#"{"tab":[]}"#, "unknown field"),
+            (r#"{"popups":[{"name":"","command":"x"}]}"#, "popups[0]: \"name\" must not be empty"),
+            (r#"{"popups":[{"name":"a","command":" "}]}"#, "\"command\" must not be empty"),
+            (r#"{"popups":[{"name":"a"}]}"#, "missing field `command`"),
+            (r#"{"popups":[{"name":"a","command":"x","key":"e"}]}"#, "invalid key \"e\""),
+            (r#"{"popups":[{"name":"a","command":"x","key":"ctrl+space"}]}"#, "is already navigationKey"),
+            (
+                r#"{"popups":[{"name":"a","command":"x","key":"alt+e"},{"name":"b","command":"y","key":"alt+e"}]}"#,
+                "popups[1] (\"b\"): key \"alt+e\" is already popup \"a\"",
+            ),
+            (r#"{"popups":[{"name":"a","command":"x","run":"tab"}]}"#, "invalid run \"tab\""),
+            (r#"{"popups":[{"name":"a","command":"x","lazy":true}]}"#, "unknown field"),
         ];
         for (text, expected) in cases {
             let err = parse(text).unwrap_err();
@@ -582,6 +706,30 @@ mod tests {
             assert!(json.contains(r#""cwd": "apps/web""#), "{json}");
             assert!(!json.contains("\"cwd\": \"\""), "{json}");
         }
+    }
+
+    #[test]
+    fn popups_and_scripts_folder() {
+        let text = r#"{"scriptsFolder":"Runs","tabs":[],"popups":[
+            {"name":"scratch","command":"nvim {tmpfile}","key":"alt+e"},
+            {"name":"tests","command":"cargo test","run":"folder","cwd":"crates/a"}]}"#;
+        let c = parse(text).unwrap();
+        assert_eq!(c.scripts_folder, "Runs");
+        assert_eq!(c.popups.len(), 2);
+        assert_eq!(c.popups[0].key, KeyBinding::parse("alt+e"));
+        assert_eq!((c.popups[0].run, c.popups[1].run), (RunIn::Float, RunIn::Folder));
+        assert_eq!(c.popups[0].cwd, Path::new("/proj"));
+        assert_eq!(c.popups[1].cwd, Path::new("/proj/crates/a"));
+        // Saved as they were; defaults are left out.
+        let json = c.to_json(Path::new("/proj"));
+        let again = parse(&json).unwrap();
+        assert_eq!((again.popups, again.scripts_folder), (c.popups, c.scripts_folder));
+        assert!(!json.contains("\"run\": \"float\"") && json.contains("\"run\": \"folder\""), "{json}");
+        // The default folder, and none.
+        assert_eq!(parse("{}").unwrap().scripts_folder, DEFAULT_SCRIPTS_FOLDER);
+        let none = parse(r#"{"scriptsFolder":""}"#).unwrap();
+        assert_eq!(none.scripts_folder, "");
+        assert!(none.to_json(Path::new("/")).contains("\"scriptsFolder\": \"\""));
     }
 
     #[test]

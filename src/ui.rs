@@ -1,13 +1,14 @@
 //! Layout and rendering.
 
-use crate::app::{App, Clipboard, Confirm, Item, Mode, Prompt, Row, RowKind};
+use crate::app::{App, Clipboard, Confirm, EntryKind, Float, Item, Mode, Prompt, Row, RowKind};
 use crate::click::Click;
-use crate::config;
+use crate::config::{self, RunIn};
+use crate::scripts;
 use crate::select::Select;
 use crate::session::Status;
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
@@ -71,6 +72,37 @@ pub fn pty_size(content: Rect) -> (u16, u16) {
     (content.height.max(1), content.width.max(1))
 }
 
+/// The float's box in `bounds`: 90% of the width and 85% of the height,
+/// centered, but no smaller than 20 x 5 where there is room.
+pub fn float_rect(bounds: Rect) -> Rect {
+    let width = (u32::from(bounds.width) * 9 / 10) as u16;
+    let height = (u32::from(bounds.height) * 85 / 100) as u16;
+    let (width, height) = (width.max(bounds.width.min(20)), height.max(bounds.height.min(5)));
+    Rect { x: bounds.x + (bounds.width - width) / 2, y: bounds.y + (bounds.height - height) / 2, width, height }
+}
+
+/// The float's screen: its box without the border.
+pub fn float_inner(outer: Rect) -> Rect {
+    outer.inner(Margin::new(1, 1))
+}
+
+/// The float: its program's screen in a box titled with its name, and why
+/// it stopped once it has.
+fn draw_float(frame: &mut Frame, f: &Float, outer: Rect) {
+    let s = &f.session;
+    let (title, color) = match &s.status {
+        Status::Exited(why) | Status::Failed(why) => (format!(" {} · {why} · any key closes ", s.tab.name), Color::Red),
+        _ => (format!(" {} ", s.tab.name), Color::Cyan),
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(color))
+        .title(truncate(&title, usize::from(outer.width.saturating_sub(2))));
+    frame.render_widget(Clear, outer);
+    frame.render_widget(block, outer);
+    render_screen(s.parser.screen(), float_inner(outer), frame.buffer_mut());
+}
+
 pub fn draw(frame: &mut Frame, app: &App) {
     if let Mode::Select { select, .. } = &app.mode {
         draw_select(frame, app, select);
@@ -82,11 +114,15 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     let area = frame.area();
     let l = app.areas(area);
-    let screen = app.active_session().parser.screen();
-
-    render_screen(screen, l.content, frame.buffer_mut());
+    render_screen(app.active_session().parser.screen(), l.content, frame.buffer_mut());
 
     let navigating = app.mode != Mode::Terminal;
+    let running = matches!(app.mode, Mode::Run { .. } | Mode::Launch { .. });
+    // While navigating, the tab list and info panel go over the float.
+    let float = app.float_shown().map(|f| (f, app.float_outer(area)));
+    if let Some((f, outer)) = float.filter(|_| navigating) {
+        draw_float(frame, f, outer);
+    }
     let tabs = l.tabs.or_else(|| navigating.then_some(l.overlay));
     let rows = app.rows();
     let mut cursor = None;
@@ -94,6 +130,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     // prompt, form or question needs it.
     let merged = app.layout().is_bar() && l.tabs.is_some();
     let status_needed = matches!(app.mode, Mode::Prompt { .. } | Mode::Edit { .. })
+        || running
         || matches!(app.mode, Mode::Navigation { confirm: Some(_), .. });
     if let Some(rect) = tabs {
         frame.render_widget(Clear, rect);
@@ -109,15 +146,29 @@ pub fn draw(frame: &mut Frame, app: &App) {
                 _ => Anchor::Right { x: rect.x + rect.width - 1, y },
             }
         };
-        if navigating {
+        // While the float is shown, x and m act on it, not on the selected row.
+        if navigating && !running && float.is_none() {
             // The panel may cover the content, not a bar or the status line.
             let bounds = if merged { l.content } else { Rect { height: l.status.y - area.y, ..area } };
             cursor = info_panel(frame, app, &rows, anchor, bounds);
         }
     }
+    if let Some((f, outer)) = float.filter(|_| !navigating) {
+        draw_float(frame, f, outer);
+    }
     if !merged || status_needed {
         frame.render_widget(Clear, l.status);
         frame.render_widget(Paragraph::new(status_line(app)), l.status);
+    }
+    // The Run window and form go over everything but the status line.
+    let above = Rect { height: l.status.y.saturating_sub(area.y), ..area };
+    let window = if merged { l.content } else { above };
+    match &app.mode {
+        Mode::Run { cursor: at, filter, typing, .. } => cursor = draw_run(frame, app, window, *at, filter, *typing),
+        Mode::Launch { id, field, values, run, input, .. } => {
+            cursor = draw_launch(frame, app, window, id, *field, values, *run, input.as_deref());
+        }
+        _ => {}
     }
 
     if let Mode::Navigation { confirm: Some(Confirm::Overwrite { file, diff }), .. } = &app.mode {
@@ -138,10 +189,210 @@ pub fn draw(frame: &mut Frame, app: &App) {
         frame.set_cursor_position(position);
         return;
     }
+    let (screen, content) = match float {
+        Some((f, outer)) => (f.session.parser.screen(), float_inner(outer)),
+        None => (app.active_session().parser.screen(), l.content),
+    };
     let (row, col) = screen.cursor_position();
-    if app.mode == Mode::Terminal && !screen.hide_cursor() && row < l.content.height && col < l.content.width {
-        frame.set_cursor_position((l.content.x + col, l.content.y + row));
+    let running = float.is_none_or(|(f, _)| f.session.is_running());
+    if app.mode == Mode::Terminal && running && !screen.hide_cursor() && row < content.height && col < content.width {
+        frame.set_cursor_position((content.x + col, content.y + row));
     }
+}
+
+/// The Run window: popups, then scripts, then what the selected one runs.
+/// Returns where the cursor goes while the filter is typed.
+fn draw_run(frame: &mut Frame, app: &App, bounds: Rect, at: usize, filter: &str, typing: bool) -> Option<(u16, u16)> {
+    let entries = app.run_list(filter);
+    let dim = Style::new().fg(Color::DarkGray);
+    let width = usize::from(bounds.width.saturating_sub(4)).min(76);
+    let mut head = Vec::new();
+    let mut cursor = None;
+    if typing || !filter.is_empty() {
+        if typing {
+            cursor = Some((0, 1 + display_width(filter)));
+        }
+        head.push(Line::from(vec![Span::styled("/", Style::new().fg(Color::Yellow)), Span::raw(filter.to_string())]));
+        head.push(Line::default());
+    }
+    let mut list = Vec::new();
+    let mut focus = 0;
+    let mut section = None;
+    for (i, e) in entries.iter().enumerate() {
+        let popup = matches!(e.kind, EntryKind::Popup { .. });
+        if section != Some(popup) {
+            section = Some(popup);
+            let title = if popup { "Popups" } else { "Scripts" };
+            list.push(Line::styled(title, Style::new().add_modifier(Modifier::BOLD)));
+        }
+        if i == at {
+            focus = list.len();
+        }
+        let right = match &e.problem {
+            Some(problem) => problem.clone(),
+            None => e.key.map(|k| k.to_string()).unwrap_or_default(),
+        };
+        let right = truncate(&right, width.saturating_sub(16));
+        let name_width = width.saturating_sub(4 + display_width(&right));
+        let name = truncate(&e.name, name_width);
+        let pad = " ".repeat(name_width.saturating_sub(display_width(&name)) + 2);
+        let style = if i == at { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() };
+        let (name_style, right_style) = match e.problem {
+            Some(_) => (style.fg(Color::DarkGray), Style::new().fg(Color::Red)),
+            None => (style, Style::new().fg(Color::Yellow)),
+        };
+        list.push(Line::from(vec![
+            Span::raw(if i == at { "> " } else { "  " }),
+            Span::styled(name, name_style),
+            Span::raw(pad),
+            Span::styled(right, right_style),
+        ]));
+    }
+    if entries.is_empty() && filter.is_empty() {
+        list.push(Line::styled("Nothing to run yet. Add \"popups\" to ide.json,", dim));
+        list.push(Line::styled(format!("or executable files to ./{}/.", scripts::DIR), dim));
+    } else if entries.is_empty() {
+        list.push(Line::styled("Nothing matches.", dim));
+    }
+    let mut details = vec![Line::default()];
+    if let Some(e) = entries.get(at) {
+        if !e.description.is_empty() {
+            details.push(Line::raw(truncate(&e.description, width)));
+        }
+        let what = match &e.kind {
+            EntryKind::Popup { command, .. } => command.clone(),
+            EntryKind::Script { file } => format!("./{}/{file}", scripts::DIR),
+        };
+        details.push(Line::styled(truncate(&what, width), Style::new().fg(Color::Cyan)));
+        if !e.vars.is_empty() {
+            let names: Vec<&str> = e.vars.iter().map(|v| v.name.as_str()).collect();
+            details.push(Line::styled(truncate(&format!("Asks for {}", names.join(", ")), width), dim));
+        }
+        let place = match e.run {
+            RunIn::Float => "a float",
+            RunIn::Folder => "a new terminal",
+        };
+        details.push(Line::styled(format!("Runs in {place} unless you choose otherwise"), dim));
+        details.push(Line::default());
+    }
+    details.push(Line::styled(
+        if typing {
+            "type to filter  ↑/↓: move  Enter: open  Esc: clear"
+        } else {
+            "j/k: move  Enter: open  /: filter  Esc: back"
+        },
+        dim,
+    ));
+    // The list scrolls to keep the selection in view.
+    let room = usize::from(bounds.height.saturating_sub(2)).saturating_sub(head.len() + details.len()).max(1);
+    let scroll = (focus + 1).saturating_sub(room).min(list.len().saturating_sub(room));
+    let mut lines = head;
+    lines.extend(list.into_iter().skip(scroll).take(room));
+    lines.extend(details);
+    centered_box(frame, " Run ", lines, bounds, cursor)
+}
+
+/// The launch form of a popup or script: its variables, where it runs, the
+/// Run button, and the command it would run. Returns where the cursor goes
+/// while a value is typed.
+#[allow(clippy::too_many_arguments)]
+fn draw_launch(
+    frame: &mut Frame,
+    app: &App,
+    bounds: Rect,
+    id: &str,
+    field: usize,
+    values: &[String],
+    run: RunIn,
+    input: Option<&str>,
+) -> Option<(u16, u16)> {
+    let entry = app.run_entries().into_iter().find(|e| e.id == id)?;
+    let dim = Style::new().fg(Color::DarkGray);
+    let width = usize::from(bounds.width.saturating_sub(4)).min(76);
+    let label_width = entry.vars.iter().map(|v| display_width(&v.label)).chain([6]).max().unwrap_or(6).min(24) + 2;
+    let label = |text: &str| {
+        let text = truncate(text, label_width - 2);
+        Span::styled(format!("{text}{}", " ".repeat(label_width - display_width(&text))), dim)
+    };
+    let current = |i: usize| {
+        if i == field && input.is_none() { Style::new().add_modifier(Modifier::REVERSED) } else { Style::new() }
+    };
+    let mut lines = Vec::new();
+    if !entry.description.is_empty() {
+        lines.push(Line::raw(truncate(&entry.description, width)));
+        lines.push(Line::default());
+    }
+    let mut cursor = None;
+    for (i, (var, value)) in entry.vars.iter().zip(values).enumerate() {
+        let shown = match input.filter(|_| i == field) {
+            Some(text) => {
+                cursor = Some((lines.len(), label_width + display_width(text)));
+                text.to_string()
+            }
+            None if var.boolean => if value == "true" { "[x]" } else { "[ ]" }.into(),
+            None if !var.choices.is_empty() => format!("‹{value}›"),
+            None => value.clone(),
+        };
+        lines.push(Line::from(vec![label(&var.label), Span::styled(shown, current(i))]));
+    }
+    if !entry.vars.is_empty() {
+        lines.push(Line::default());
+    }
+    let vars = entry.vars.len();
+    let place = match (run, app.scripts_folder()) {
+        (RunIn::Float, _) => " over the current tab".to_string(),
+        (RunIn::Folder, "") => " a new terminal at the end of the config".to_string(),
+        (RunIn::Folder, folder) => format!(" a new terminal in {folder}"),
+    };
+    let target = if run == RunIn::Float { "‹Float›" } else { "‹Folder›" };
+    lines.push(Line::from(vec![label("Run in"), Span::styled(target, current(vars)), Span::styled(place, dim)]));
+    lines.push(Line::default());
+    lines.push(Line::from(vec![
+        label(""),
+        Span::styled("[r] ", Style::new().fg(Color::Yellow)),
+        Span::styled("Run", current(vars + 1)),
+    ]));
+    lines.push(Line::default());
+    let command = app.preview_command(&entry, values);
+    lines.push(Line::styled(truncate(&format!("$ {command}"), width), Style::new().fg(Color::Cyan)));
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        if input.is_some() {
+            "Enter: set  Esc: cancel  Ctrl+U: clear"
+        } else {
+            "j/k: choose  Enter/Space: change  r: run  Esc: back"
+        },
+        dim,
+    ));
+    centered_box(frame, &format!(" Run {} ", entry.name), lines, bounds, cursor)
+}
+
+/// A box with the lines, centered in `bounds`. `cursor` (line, column of
+/// the text) becomes a screen position, if it is inside.
+fn centered_box(
+    frame: &mut Frame,
+    title: &str,
+    lines: Vec<Line>,
+    bounds: Rect,
+    cursor: Option<(usize, usize)>,
+) -> Option<(u16, u16)> {
+    let widest = lines.iter().map(Line::width).max().unwrap_or(0).max(display_width(title));
+    let width = (widest as u16 + 4).clamp(44.min(bounds.width), bounds.width);
+    let height = (lines.len() as u16 + 2).min(bounds.height);
+    if width < 10 || height < 3 {
+        return None;
+    }
+    let rect =
+        Rect { x: bounds.x + (bounds.width - width) / 2, y: bounds.y + (bounds.height - height) / 2, width, height };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(truncate(title, usize::from(width) - 2))
+        .padding(Padding::horizontal(1));
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+    let (line, col) = cursor?;
+    let (x, y) = (rect.x + 2 + col as u16, rect.y + 1 + line as u16);
+    (x < rect.x + rect.width - 1 && y < rect.y + rect.height - 1).then_some((x, y))
 }
 
 /// Select mode: the frozen screen with the selection shown reversed, and
@@ -429,6 +680,7 @@ fn rule_text(app: &App) -> String {
     let key = app.nav_key().to_string();
     let select = app.select_key();
     match &app.mode {
+        Mode::Terminal if app.float.is_some() => float_note(app),
         Mode::Terminal => match &app.active_session().status {
             Status::Exited(why) | Status::Failed(why) => {
                 format!("{} stopped: {why} · {key} r: restart", app.active_session().tab.name)
@@ -437,16 +689,40 @@ fn rule_text(app: &App) -> String {
         },
         _ => format!(
             "h/l: move  j/k: config  Enter/1-9: open  n: new terminal  f: new folder  c: config  s: save  b: hide  \
-             {select}: select text  {}: open links  q: quit",
+             o: run  {select}: select text  {}: open links  q: quit",
             app.click_key()
         ),
     }
 }
 
+/// What the status line says about the float in Terminal mode.
+fn float_note(app: &App) -> String {
+    let Some(f) = &app.float else { return String::new() };
+    let key = app.nav_key();
+    let name = &f.session.tab.name;
+    let shows = app
+        .run_entries()
+        .into_iter()
+        .find(|e| e.id == f.id)
+        .and_then(|e| e.key)
+        .map_or_else(|| format!("{key} o, Enter"), |k| k.to_string());
+    match &f.session.status {
+        Status::Exited(why) | Status::Failed(why) if f.hidden => {
+            format!("{name} (hidden) stopped: {why} · {shows}: show it")
+        }
+        Status::Exited(why) | Status::Failed(why) => format!("{name} stopped: {why} · any key closes it"),
+        _ if f.hidden => format!("{name} runs hidden · {shows}: show it"),
+        _ => format!("{name} · {key}: navigate, then x: close  m: move to a terminal"),
+    }
+}
+
 /// The TERMINAL or NAVIGATE badge.
 fn mode_badge(app: &App) -> Span<'static> {
-    let (text, color) =
-        if app.mode == Mode::Terminal { (" TERMINAL ", Color::Blue) } else { (" NAVIGATE ", Color::Yellow) };
+    let (text, color) = match app.mode {
+        Mode::Terminal => (" TERMINAL ", Color::Blue),
+        Mode::Run { .. } | Mode::Launch { .. } => (" RUN ", Color::Green),
+        _ => (" NAVIGATE ", Color::Yellow),
+    };
     Span::styled(text, Style::new().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD))
 }
 
@@ -886,6 +1162,9 @@ fn status_line(app: &App) -> Line<'_> {
     let select_key = app.select_key();
     let session = app.active_session();
     match &app.mode {
+        Mode::Terminal if app.float.is_some() => {
+            Line::from(vec![badge(" TERMINAL ", Color::Blue), Span::raw(format!(" {}", float_note(app)))])
+        }
         Mode::Terminal => {
             let state = match &session.status {
                 Status::Running => String::new(),
@@ -938,9 +1217,13 @@ fn status_line(app: &App) -> Line<'_> {
                 }
                 (Confirm::Close, _) => format!("Close running {name:?}?"),
                 (Confirm::Restart, _) => format!("Restart running {name:?}?"),
+                (Confirm::CloseFloat, _) => {
+                    let name = app.float.as_ref().map_or("", |f| f.session.tab.name.as_str());
+                    format!("Close {name:?} and stop it?")
+                }
                 (Confirm::Overwrite { file, .. }, _) => format!("Overwrite ./{file}? (see the changes)"),
                 (Confirm::Quit, _) => {
-                    let n = running(&mut app.sessions());
+                    let n = running(&mut app.sessions().chain(app.float.iter().map(|f| &f.session)));
                     format!("Quit ide and stop {n} running session(s)?")
                 }
             };
@@ -948,10 +1231,33 @@ fn status_line(app: &App) -> Line<'_> {
         }
         Mode::Select { select, .. } => select_status(app, select, badge(select.mode_name(), Color::Green)),
         Mode::Click { click, .. } => click_status(click, badge(" CLICK ", Color::Magenta)),
+        Mode::Run { typing, .. } => {
+            let hint = match &app.message {
+                Some(message) => message.clone(),
+                None if *typing => "type to filter  ↑/↓: move  Enter: open  Esc: clear".into(),
+                None => "j/k: move  Enter: open  /: filter  Esc: back".into(),
+            };
+            Line::from(vec![badge(" RUN ", Color::Green), Span::raw(format!(" {hint}"))])
+        }
+        Mode::Launch { input, .. } => {
+            let hint = match (&app.message, input) {
+                (Some(message), _) => message.clone(),
+                (None, Some(_)) => "Enter: set  Esc: cancel  Ctrl+U: clear".into(),
+                (None, None) => "j/k: choose  Enter/Space: change  r: run  Esc: back".into(),
+            };
+            Line::from(vec![badge(" RUN ", Color::Green), Span::raw(format!(" {hint}"))])
+        }
         Mode::Navigation { .. } => Line::from(vec![
             badge(" NAVIGATE ", Color::Yellow),
             match &app.message {
                 Some(message) => Span::raw(format!(" {message}")),
+                None if app.float_shown().is_some() => {
+                    let name = app.float.as_ref().map_or("", |f| f.session.tab.name.as_str());
+                    Span::raw(format!(
+                        " float {name}: x: close  m: move to a terminal  Esc: back to it  \
+                         Enter/1-9: open a tab (hides it)  o: run"
+                    ))
+                }
                 None => {
                     let moves = if app.layout().is_bar() {
                         "h/l: move  j/k: config  Enter/1-9: open/fold"
@@ -959,7 +1265,7 @@ fn status_line(app: &App) -> Line<'_> {
                         "j/k: move  h/l: config  Enter/1-9: open/fold"
                     };
                     Span::raw(format!(
-                        " {moves}  n: new terminal  f: new folder  s: save  c: config  b: tab list  \
+                        " {moves}  n: new terminal  f: new folder  o: run  s: save  c: config  b: tab list  \
                          {select_key}: select text  {}: open links  q: quit  Esc: back",
                         app.click_key()
                     ))

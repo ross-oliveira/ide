@@ -28,6 +28,11 @@ session is a real interactive terminal and keeps running while hidden.
 screen and copy from it with Vim's keys) and **Click** (open the links on the
 screen from the keyboard). See [Keys](#keys).
 
+Besides tabs, `ide` runs one-off commands: [popups and scripts](#popups-and-scripts),
+in a large floating window that closes when the program ends (a quick edit
+in Neovim, say) or as a new tab in a `Scripts` folder. Scripts in
+`.ide/scripts/` can declare variables that `ide` asks for before running them.
+
 It is a plain TUI: it works in any terminal, over SSH and on headless Linux
 and macOS. There is no daemon, mouse support, splits or detach/reattach.
 
@@ -104,6 +109,10 @@ See [`examples/ide.json`](examples/ide.json):
       ]
     },
     { "name": "Shell" }
+  ],
+  "popups": [
+    { "name": "Scratch", "command": "nvim {tmpfile}", "key": "alt+e" },
+    { "name": "Tests", "command": "pnpm test", "run": "folder" }
   ]
 }
 ```
@@ -119,6 +128,8 @@ See [`examples/ide.json`](examples/ide.json):
 | `sidebarVisible` | `true` | Whether the tab list (sidebar or bar) is shown at startup. |
 | `icons` | `auto` | Nerd Font folder and terminal icons in the sidebar: `on`, `off`, or `auto`, which shows them in terminals that bundle the Nerd Font symbols (kitty, WezTerm, Ghostty). Use `on` if your terminal font is a Nerd Font. |
 | `override` | `false` | Open this config on its own, ignoring the others (see below). |
+| `popups` | none | Commands to run on demand, from the Run window (`o`) or with their own key. See [Popups and scripts](#popups-and-scripts). |
+| `scriptsFolder` | `Scripts` | The folder that popups and scripts run as tabs go into. `""`: no folder, they go at the end of the config. |
 
 ### Several configs
 
@@ -190,6 +201,7 @@ by `ide` and never reach a session:
 | `y` | Copy the selected session or folder |
 | `p` / `P` | Paste below / above the selection |
 | `b` | Toggle the tab list |
+| `o` | Open the Run window: popups and scripts (see [Popups and scripts](#popups-and-scripts)) |
 | `q` | Quit (asks first if sessions are running) |
 | `Esc` / navigation key | Back to Terminal mode |
 
@@ -252,6 +264,100 @@ columns) the sidebar is hidden automatically.
 Sidebar glyphs: `>` active session (on a collapsed folder: it is inside),
 `─ name ─` start of a config, `▾`/`▸` expanded/collapsed folder (with icons: an open/closed folder icon), `◌` lazy, not started yet, `●` running, `○` exited, `✗` failed to
 start. The status line shows the mode, shortcuts and why a session stopped.
+
+### Popups and scripts
+
+Popups and scripts are commands you run now and then, rather than tabs
+that are always open. Each one runs in one of two places:
+
+| Run in | What happens |
+| --- | --- |
+| **Float** | A large window over the current tab. When the program exits with status 0, the float closes by itself. If it fails, it stays with the exit status in its border until you press a key. |
+| **Folder** | A new tab in the scripts folder (`Scripts` unless `scriptsFolder` says otherwise), created when first needed. Every run is a new tab. |
+
+**Popups** are defined in the config:
+
+```json
+"popups": [
+  { "name": "scratch", "command": "nvim {tmpfile}", "key": "alt+e" },
+  { "name": "htop", "command": "htop" },
+  { "name": "tests", "command": "cargo test", "run": "folder" }
+]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Required. Shown in the Run window, the float's border and the tab name. |
+| `command` | Required. Runs through `$SHELL -c`, like a tab's command. `{tmpfile}` is replaced by a new empty temporary file, removed when the session ends. |
+| `key` | Optional. Runs it from any mode, written like `navigationKey`. Without a key, it only runs from the Run window. |
+| `run` | `float` (default) or `folder`. |
+| `cwd` | Optional directory, relative to the project, like a tab's. |
+
+**Scripts** are the files in `.ide/scripts/` (any language, run directly, so
+the shebang picks the interpreter, and they must be executable). The comment
+block at the top of a script can tell `ide` about it:
+
+```sh
+#!/usr/bin/env bash
+# @description Deploy a branch to an environment
+# @key alt+d
+# @run folder
+# @var BRANCH  "Branch to deploy"  default=main
+# @var TARGET  "Environment"       choices=staging,prod
+# @var DRY_RUN "Dry run"           type=bool default=true
+set -euo pipefail
+echo "Deploying ${BRANCH:?} to ${TARGET:?}"
+```
+
+| Annotation | Meaning |
+| --- | --- |
+| `@description <text>` | Shown in the Run window and the form. |
+| `@key <key>` | Like a popup's `key`. |
+| `@run float` / `@run folder` | Where it runs by default. Scripts default to `folder`. |
+| `@var NAME "Label" …` | A variable to ask for. Options: `default=<value>` (literal, never run), `choices=a,b,c` (cycled), `type=bool` (a toggle passed as `true`/`false`). A label with spaces goes in double quotes. |
+
+Only the lines starting with `#` at the top count (after the shebang), up to
+the first line that does not. An unknown or malformed annotation is shown as
+the script's problem in the Run window, and the script can't run until it is
+fixed.
+
+Variables reach the script as **environment variables**, never pasted into
+its text. `ide` runs `env BRANCH=main TARGET=prod … ./.ide/scripts/deploy.sh`
+from the project directory, quoting the values for the shell, so the
+script still runs on its own (`BRANCH=x TARGET=y ./deploy.sh`). As the values
+are part of the tab's command, the tab's window shows exactly what ran, `r`
+reruns it with the same values, and saving keeps them.
+
+**The Run window** (`o` while navigating) lists the popups of every open
+config, then the scripts (read again each time it opens). `j`/`k` move, `/`
+filters by name, and Enter opens the form. The form has a field per
+variable, then **Run in** (Float or Folder), then the Run button; the
+command it would run is shown below. `j`/`k` choose, Enter or Space changes
+a field (text is typed, then Enter), and `r` runs. The form starts with the
+values and target of the last run, or else with the defaults.
+
+A popup's or script's **key** runs it at once, the way it last ran. Only if
+a variable has no value yet does the form open first.
+
+**Floats in Navigation mode:** while a float is shown, the navigation key
+keeps it on screen, and:
+
+| Key | Action |
+| --- | --- |
+| `x` | Close the float (asks first while its program runs) |
+| `m` | Move it into the scripts folder as an ordinary tab, still running |
+| `Esc` / navigation key | Back into the float |
+| `Enter`, `1`–`9`, `n` | Open a tab, which hides the float. It keeps running; its key (or choosing it in the Run window) shows it again |
+
+There is one float at a time. Starting another float while one still runs
+shows the running one, so you can close it with `x` first.
+
+Tabs made by runs are ordinary tabs: move, rename, restart, close or save
+them as usual (`x` on the scripts folder closes them all). They are created
+`lazy`, so a saved run doesn't run again when `ide` starts until you open it.
+
+**Security:** scripts are code in the project, like its configs. `ide`
+reads their header to list them but only runs one when you ask.
 
 ### Select mode
 
@@ -459,12 +565,14 @@ src/
   main.rs     argument handling, config loading and override choice, terminal setup/restore (RAII guard, panic hook), signal and input threads
   config.rs   ide.json / ide.<name>.json discovery, parsing, validation and saving
   app.rs      app state (configs, folders, sessions), navigation state machine, edit form, session lifecycle, main loop
+  app/launch.rs  popups and scripts: the Run window, the launch form, the float and the scripts folder
+  scripts.rs  .ide/scripts discovery, header annotations (@var …), shell quoting
   session.rs  PTY spawning, reader/writer threads, query replies, process-group shutdown
   input.rs    navigation key bindings and key/paste encoding
   click.rs    click mode: finding URLs, paths and hyperlinks on the frozen screen
   select.rs   select mode: the frozen screen as text, Vim motions, text objects, visual selections, search
   clipboard.rs  copying to the system clipboard (pbcopy, wl-copy, xclip, xsel, or OSC 52), opening links
-  ui.rs       layout, terminal rendering, sidebar and bar, info/edit panel, override picker and status line
+  ui.rs       layout, terminal rendering, sidebar and bar, info/edit panel, float, Run window and form, override picker and status line
 ```
 
 The main loop owns all state. Keyboard input, signals and PTY output (one

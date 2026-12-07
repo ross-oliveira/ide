@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Popups: commands in the config (`popups`) to run on demand, from the new Run window (`o` while navigating) or with their own `key`. `{tmpfile}` in a command stands for a new temporary file, removed afterwards.
+- Scripts: executable files in `.ide/scripts/` are listed in the Run window. Annotations in their header (`# @description`, `# @key`, `# @run`, `# @var NAME "Label" default=… choices=… type=bool`) describe them and declare variables, which a form asks for and passes as environment variables.
+- Floats: a popup or script can run in a large window over the current tab. It closes when its program exits with status 0 and stays with the exit status when it fails. While navigating, `x` closes it (asking while it runs), `m` moves it into a tab, and opening a tab hides it until its key shows it again.
+- Runs can also go into a tab in the scripts folder, `Scripts` by default (`scriptsFolder`; `""` for none). These are ordinary tabs that can be saved; they are lazy, so saved runs don't start with `ide`.
+
 ## 0.6.1 - 2026-12-04
 
 ### Added

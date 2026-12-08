@@ -1290,7 +1290,7 @@ fn select_status<'a>(app: &App, select: &Select, badge: Span<'a>) -> Line<'a> {
             .into(),
         _ => format!(
             "h/j/k/l w/b/e 0/$ gg/G f/t: move  v/V/Ctrl+V: select  yy: copy line  p: paste into the terminal  \
-             /: search  Esc/{}: back",
+             i/a: put the terminal cursor here  /: search  Esc/{}: back",
             app.select_key()
         ),
     };

@@ -386,6 +386,7 @@ keys. The cursor starts where the active terminal's cursor is.
 | `y` | Copy the selection (`Y`: its whole lines) |
 | `yy` / `Y`, `y` + motion or object | Copy lines (`3yy`), or as far as the motion goes: `yw`, `y$`, `yiw`, `yi(`, `yf)` |
 | `p` / `P` | Paste into the active terminal and go back to Terminal mode: the selection if there is one, otherwise the last copied text |
+| `i` / `a` | Put the terminal's cursor on the character under the cursor (`a`: just after it) and go back to Terminal mode. A program that takes mouse clicks (Neovim, lazygit, htop, most TUIs with fields) gets a click there; otherwise, as at a shell prompt, `ide` presses Left or Right until the cursor gets there, which works along the line the cursor is on (including rows it wrapped onto) |
 | `Esc`, `q`, select key | Back to the mode you came from (`Esc` first stops a selection or a pending `y`) |
 | navigation or click key | Leave and do what it does |
 

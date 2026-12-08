@@ -187,6 +187,39 @@ pub enum RowKind {
 
 const PROMPT_MAX_CHARS: usize = 64;
 
+/// How many characters the cursor of a line editor (a shell prompt) has to
+/// move to reach a cell: negative to the left. The cell must be on the
+/// cursor's line, which may go on over rows the terminal wrapped. Past the
+/// end of the text it stops at the end.
+fn arrow_presses(screen: &vt100::Screen, target: (u16, u16)) -> Result<isize, String> {
+    let cursor = screen.cursor_position();
+    let (_, width) = screen.size();
+    let width = width.get();
+    let (from, to) = (cursor.min(target), cursor.max(target));
+    if (from.0..to.0).any(|r| !screen.row_wrapped(r)) {
+        return Err("Without mouse support, i and a only move along the cursor's line".into());
+    }
+    let written = |(r, c): (u16, u16)| screen.cell(r, c).is_some_and(|cell| cell.has_contents());
+    // Blank cells after the text, short of the cursor, are not part of it.
+    let mut to = to;
+    if to == target {
+        let end = (0..width).rev().find(|&c| written((to.0, c))).map_or(0, |c| c + 1);
+        to.1 = to.1.min(end.max(if to.0 == from.0 { from.1 } else { 0 }));
+    }
+    let mut n = 0isize;
+    let (mut r, mut c) = from;
+    while (r, c) < to {
+        if !screen.cell(r, c).is_some_and(|cell| cell.is_wide_continuation()) {
+            n += 1;
+        }
+        c += 1;
+        if c == width {
+            (r, c) = (r + 1, 0);
+        }
+    }
+    Ok(if target < cursor { -n } else { n })
+}
+
 /// h/l in a top or bottom bar, which shows one configuration at a time:
 /// they move along it and stop at its ends; j/k switch configurations.
 /// Landing on a terminal switches to it at once, staying in Navigation
@@ -1462,8 +1495,49 @@ impl App {
                 let session = self.focused_session();
                 session.write(input::encode_paste(&text, session.parser.screen().bracketed_paste()));
             }
+            select::Outcome::Click(x, y) => match self.click_at(x, y) {
+                Ok(()) => self.mode = Mode::Terminal,
+                Err(message) => {
+                    if let Mode::Select { select, .. } = &mut self.mode {
+                        select.message = Some(message);
+                    }
+                }
+            },
         }
         pass_on
+    }
+
+    /// Moves the focused terminal's cursor to a cell of the frozen screen
+    /// (relative to it, like select mode's positions): a mouse click for a
+    /// program that asked for them, otherwise arrow keys along the line the
+    /// cursor is on, as terminals do for a click on a shell prompt.
+    fn click_at(&self, x: u16, y: u16) -> Result<(), String> {
+        let focus = self.focus_area();
+        let (left, top) = (focus.x - self.host.x, focus.y - self.host.y);
+        // `a` on the last column lands just past it: the last column then.
+        if y < top || y >= top + focus.height || x < left || x > left + focus.width || focus.width == 0 {
+            return Err("Outside the terminal".into());
+        }
+        let (row, col) = (y - top, (x - left).min(focus.width - 1));
+        let session = self.focused_session();
+        let screen = session.parser.screen();
+        let mode = screen.mouse_protocol_mode();
+        if mode != vt100::MouseProtocolMode::None {
+            let bytes = input::encode_click(col, row, mode, screen.mouse_protocol_encoding());
+            if bytes.is_empty() {
+                return Err("Too far right for this program's mouse reports".into());
+            }
+            session.write(bytes);
+            return Ok(());
+        }
+        if screen.alternate_screen() {
+            return Err(format!("{} doesn't take mouse clicks", session.tab.name));
+        }
+        let presses = arrow_presses(screen, (row, col))?;
+        let app_cursor = screen.application_cursor();
+        let arrow = KeyEvent::new(if presses < 0 { KeyCode::Left } else { KeyCode::Right }, KeyModifiers::NONE);
+        session.write(input::encode_key(&arrow, app_cursor).repeat(presses.unsigned_abs()));
+        Ok(())
     }
 
     fn select_item(&mut self, key: Key) {
@@ -2046,6 +2120,26 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrow_presses_along_the_cursor_line() {
+        let mut parser = vt100::Parser::new(4.try_into().unwrap(), 10.try_into().unwrap(), 0);
+        // A line the terminal wrapped, then the cursor after "klm".
+        parser.process(b"abcdefghijklm");
+        let screen = parser.screen();
+        assert_eq!(arrow_presses(screen, (0, 2)), Ok(-11));
+        assert_eq!(arrow_presses(screen, (1, 1)), Ok(-2));
+        // Past the end of the text, it stops there.
+        assert_eq!(arrow_presses(screen, (1, 8)), Ok(0));
+        assert!(arrow_presses(screen, (2, 0)).is_err(), "not the cursor's line");
+        // A wide character is one press.
+        let mut parser = vt100::Parser::new(4.try_into().unwrap(), 10.try_into().unwrap(), 0);
+        parser.process("a界b".as_bytes());
+        assert_eq!(arrow_presses(parser.screen(), (0, 0)), Ok(-3));
+        // Spaces typed at the end count; empty cells after them do not.
+        parser.process(b"  \x1b[2D");
+        assert_eq!(arrow_presses(parser.screen(), (0, 9)), Ok(2));
+    }
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)

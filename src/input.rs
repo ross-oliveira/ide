@@ -175,6 +175,48 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+/// Encodes a left click at a 0-based cell for a child that asked for mouse
+/// reports: the press, and the release unless it wants presses only.
+/// Returns nothing for a cell the encoding cannot express.
+pub fn encode_click(
+    col: u16,
+    row: u16,
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+) -> Vec<u8> {
+    use vt100::{MouseProtocolEncoding as E, MouseProtocolMode as M};
+    let (x, y) = (u32::from(col) + 1, u32::from(row) + 1);
+    let events: &[(u32, bool)] = if mode == M::Press { &[(0, true)] } else { &[(0, true), (3, false)] };
+    let mut out = Vec::new();
+    for &(button, press) in events {
+        match encoding {
+            E::Sgr => {
+                // SGR reports the button on release too, with a final `m`.
+                let final_byte = if press { 'M' } else { 'm' };
+                out.extend(format!("\x1b[<0;{x};{y}{final_byte}").bytes());
+            }
+            // Each value is offset by 32: a byte up to 255, or in UTF-8 a
+            // character up to 2047.
+            E::Default | E::Utf8 => {
+                let max = if encoding == E::Utf8 { 2047 - 32 } else { 255 - 32 };
+                if x > max || y > max {
+                    return Vec::new();
+                }
+                out.extend(b"\x1b[M");
+                for v in [button, x, y] {
+                    let c = char::from_u32(v + 32).unwrap_or(' ');
+                    if encoding == E::Utf8 {
+                        out.extend(c.to_string().bytes());
+                    } else {
+                        out.push(v as u8 + 32);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +302,17 @@ mod tests {
         for bad in ["", "g", "shift+g", "f13", "super+x", "ctrl+", "ctrl+foo"] {
             assert!(KeyBinding::parse(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn mouse_clicks() {
+        use vt100::{MouseProtocolEncoding as E, MouseProtocolMode as M};
+        assert_eq!(encode_click(4, 2, M::PressRelease, E::Sgr), b"\x1b[<0;5;3M\x1b[<0;5;3m");
+        assert_eq!(encode_click(4, 2, M::Press, E::Sgr), b"\x1b[<0;5;3M");
+        assert_eq!(encode_click(0, 0, M::ButtonMotion, E::Default), b"\x1b[M !!\x1b[M#!!");
+        // The default encoding stops at column 223; UTF-8 goes further.
+        assert!(encode_click(300, 0, M::PressRelease, E::Default).is_empty());
+        let utf8 = encode_click(300, 0, M::Press, E::Utf8);
+        assert_eq!(utf8, [b"\x1b[M ".as_slice(), "\u{14d}".as_bytes(), b"!"].concat());
     }
 }

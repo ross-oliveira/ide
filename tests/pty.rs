@@ -965,6 +965,39 @@ fn select_mode_copies_from_a_frozen_screen_and_pastes() {
 }
 
 #[test]
+fn select_mode_i_clicks_or_moves_the_cursor() {
+    // cat -v shows what the terminal receives, one key at a time.
+    let echo = "stty -icanon -echo; cat -v";
+    let (mut app, rx) = app(&format!(
+        r#"{{"name":"mouse","command":"printf 'hello world\\033[?1000h\\033[?1006h'; {echo}"}},
+           {{"name":"line","command":"printf 'first\\r\\nabc def'; {echo}"}}"#
+    ));
+    wait_for(&mut app, &rx, |s| s.contains("hello world"));
+    // A program that asked for mouse reports gets a click on the cell.
+    for e in [select_key(), ch('b'), ch('i')] {
+        app.handle(e);
+    }
+    assert_eq!(app.mode, Mode::Terminal);
+    wait_for(&mut app, &rx, |s| s.contains("^[[<0;7;1M^[[<0;7;1m"));
+
+    // Without them, arrow keys move along the cursor's line.
+    app.handle(toggle());
+    app.handle(ch('2'));
+    wait_for(&mut app, &rx, |s| s.contains("abc def"));
+    for e in [select_key(), ch('k'), ch('i')] {
+        app.handle(e);
+    }
+    let Mode::Select { select, .. } = &app.mode else { panic!("{:?}", app.mode) };
+    assert!(select.message.as_deref().is_some_and(|m| m.contains("cursor's line")), "{:?}", select.message);
+    for e in [ch('j'), ch('b'), ch('b'), ch('a')] {
+        app.handle(e);
+    }
+    assert_eq!(app.mode, Mode::Terminal);
+    wait_for(&mut app, &rx, |s| s.contains(&format!("abc def{}", "^[[D".repeat(6))));
+    app.shutdown();
+}
+
+#[test]
 fn hyperlinks_are_tracked_through_scrolling_and_overwrites() {
     let (tx, _rx) = channel();
     let mut s = Session::new(1, Tab { lazy: true, ..tab("true") }, (4, 30), &tx);

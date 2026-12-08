@@ -42,6 +42,9 @@ pub enum Outcome {
     Copy(String),
     /// Paste the text into the active terminal, or the last copied text.
     Paste(Option<String>),
+    /// Click at this screen position (`i`, or `a` just after the cursor)
+    /// and go back to the terminal.
+    Click(u16, u16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1165,6 +1168,13 @@ impl Select {
                 Some((text, _)) => Outcome::Paste(Some(text)),
                 None => Outcome::Paste(None),
             },
+            // Like Vim's insert and append: back to the terminal with its
+            // cursor on the character, or just after it.
+            (KeyCode::Char(c @ ('i' | 'a')), false) => {
+                let g = self.glyph(self.cursor);
+                let x = if c == 'a' { g.x + g.width } else { g.x };
+                Outcome::Click(x, self.rows[self.cursor.line])
+            }
             (KeyCode::Char('/'), false) => {
                 self.prompt = Some((true, String::new()));
                 Outcome::None
@@ -1366,6 +1376,17 @@ mod tests {
         let mut s = screen(TEXT);
         assert_eq!(keys(&mut s, "p"), [Outcome::Paste(None)]);
         assert_eq!(keys(&mut s, "wvep").pop(), Some(Outcome::Paste(Some("cargo".into()))));
+    }
+
+    #[test]
+    fn insert_and_append_click() {
+        let mut s = screen(TEXT);
+        assert_eq!(keys(&mut s, "wi"), [Outcome::None, Outcome::Click(2, 0)]);
+        assert_eq!(keys(&mut s, "a"), [Outcome::Click(3, 0)]);
+        assert_eq!(keys(&mut s, "ja"), [Outcome::None, Outcome::Click(3, 1)]);
+        // After y or while selecting, i and a still start text objects.
+        assert_eq!(copy(&mut s, "kyiw"), "cargo");
+        assert_eq!(copy(&mut s, "viwy"), "cargo");
     }
 
     #[test]

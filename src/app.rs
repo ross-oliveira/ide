@@ -189,12 +189,18 @@ const PROMPT_MAX_CHARS: usize = 64;
 
 /// h/l in a top or bottom bar, which shows one configuration at a time:
 /// they move along it and stop at its ends; j/k switch configurations.
-pub fn bar_move(mode: &mut Mode, down: bool, rows: &[NavRow]) {
-    let Mode::Navigation { selected, .. } = mode else { return };
+/// Landing on a terminal switches to it at once, staying in Navigation
+/// mode, so h/l flip through tabs; a folder or divider is only selected.
+pub fn bar_move(mode: &mut Mode, down: bool, rows: &[NavRow]) -> Action {
+    let Mode::Navigation { selected, .. } = mode else { return Action::None };
     let config = rows.get(*selected).map_or(0, |r| r.config);
     let next = if down { *selected + 1 } else { selected.wrapping_sub(1) };
-    if rows.get(next).is_some_and(|r| r.config == config) {
-        *selected = next;
+    match rows.get(next) {
+        Some(r) if r.config == config => {
+            *selected = next;
+            if r.kind == RowKind::Session { Action::Activate(next) } else { Action::None }
+        }
+        _ => Action::None,
     }
 }
 
@@ -1197,8 +1203,7 @@ impl App {
         let action = match key.code {
             _ if self.float_nav_key(key) => Action::None,
             KeyCode::Char('h' | 'l') | KeyCode::Left | KeyCode::Right if bar => {
-                bar_move(&mut self.mode, matches!(key.code, KeyCode::Char('l') | KeyCode::Right), &nav_rows);
-                Action::None
+                bar_move(&mut self.mode, matches!(key.code, KeyCode::Char('l') | KeyCode::Right), &nav_rows)
             }
             KeyCode::Char('j' | 'k') | KeyCode::Down | KeyCode::Up if bar => {
                 bar_config(&mut self.mode, matches!(key.code, KeyCode::Char('j') | KeyCode::Down), &nav_rows);

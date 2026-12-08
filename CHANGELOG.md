@@ -9,6 +9,10 @@
 - Floats: a popup or script can run in a large window over the current tab. It closes when its program exits with status 0 and stays with the exit status when it fails. While navigating, `x` closes it (asking while it runs), `m` moves it into a tab, and opening a tab hides it until its key shows it again.
 - Runs can also go into a tab in the scripts folder, `Scripts` by default (`scriptsFolder`; `""` for none). These are ordinary tabs that can be saved; they are lazy, so saved runs don't start with `ide`.
 
+### Changed
+
+- In a `top` or `bottom` bar, `h`/`l` switch to the previous or next tab right away and stay in Navigation mode, so you can flip through tabs. Digits and `Enter` still open a tab and go back to Terminal mode.
+
 ## 0.6.1 - 2026-12-04
 
 ### Added

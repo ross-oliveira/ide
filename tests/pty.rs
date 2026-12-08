@@ -841,10 +841,17 @@ fn bar_layout_shows_one_config() {
         app.handle(ch('l'));
     }
     assert_eq!(selected(&app), 2, "l stops at the last row of main");
+    // Landing on a terminal switches to it (starting a lazy one) and stays
+    // in Navigation mode; the folder on the way was only selected.
+    assert_eq!(app.active_session().tab.name, "Dev");
+    assert!(app.active_session().is_running(), "the lazy tab started");
+    assert!(matches!(app.mode, Mode::Navigation { .. }));
     for _ in 0..3 {
         app.handle(ch('h'));
     }
     assert_eq!(selected(&app), 0, "h stops at the first row");
+    assert_eq!(app.active_session().tab.name, "Editor");
+    assert!(matches!(app.mode, Mode::Navigation { .. }));
     app.handle(ch('j'));
     assert_eq!(app.row_name(app.rows()[selected(&app)]), "local");
     let lines = screen(&app);

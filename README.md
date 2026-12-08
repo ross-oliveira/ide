@@ -459,9 +459,9 @@ from the sidebar's:
 
 | Key | In a bar |
 | --- | --- |
-| `h` / `l`, Left / Right | Previous / next tab of the config shown (stops at its ends) |
+| `h` / `l`, Left / Right | Switch to the previous / next tab of the config shown, staying in Navigation mode (stops at its ends; a folder is only selected) |
 | `j` / `k`, Down / Up | Next / previous config |
-| `1`–`9` | Open that session or fold that folder of the config shown (each config numbers from 1) |
+| `1`–`9` | Open that session and go back to Terminal mode, or fold that folder, of the config shown (each config numbers from 1) |
 
 Everything else is the same, and the info panel sits above (or below) the
 bar, by the selected tab.
